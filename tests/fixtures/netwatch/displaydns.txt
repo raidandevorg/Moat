@@ -1,0 +1,18 @@
+
+Windows IP Configuration
+
+    registry.ollama.ai
+    ----------------------------------------
+    Record Name . . . . . : registry.ollama.ai
+    Record Type . . . . . : 1
+    Time To Live  . . . . : 120
+    Data Length . . . . . : 4
+    Section . . . . . . . : Answer
+    A (Host) Record . . . : 203.0.113.7
+
+    example.net
+    ----------------------------------------
+    Record Name . . . . . : example.net
+    Record Type . . . . . : 28
+    Section . . . . . . . : Answer
+    AAAA Record . . . . . : 2001:db8::7

@@ -1,0 +1,40 @@
+# Category: CI workflow.
+# Purpose: runs the offline unittest suite on Windows, Linux and macOS for every push and pull request,
+#   and checks that the package installs and the `moat` command starts.
+# Where it fits: GitHub Actions; tests live in tests/, packaging in pyproject.toml.
+# Rules: offline only (the suite uses temp dirs and loopback servers); never needs secrets.
+# Gotchas: a few tests skip by design (no jinja2 / numpy, atime, symlink privilege); the
+#   "with extras" job installs jinja2 and numpy so those paths run too.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.10", "3.11", "3.12", "3.13"]
+        extras: [""]
+        include:
+          - os: ubuntu-latest
+            python: "3.13"
+            extras: "[all]"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: python -m pip install ".${{ matrix.extras }}"
+      - name: CLI starts
+        run: moat --help
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v

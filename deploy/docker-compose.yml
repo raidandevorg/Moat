@@ -1,0 +1,124 @@
+# Category: deployment config (layer 3 of the local-LLM defence plan: the runner).
+#
+# Purpose: Runs ollama/ollama in a container that cannot do much even if a model file or a
+# prompt-injected request compromises it: non-root, read-only root filesystem, read-only
+# model store, no home-directory or host-path mounts, every capability dropped, no privilege
+# escalation, memory and PID caps, published on 127.0.0.1 only, and attached to an
+# "internal" network so it has no route to the internet.
+#
+# Where it fits: the runner behind llmguard/authproxy.py. Clients talk to the proxy on
+# 127.0.0.1:11435; the proxy talks to this container on 127.0.0.1:${OLLAMA_PORT}. Pair it with
+# docker-compose.pull.yml for the one-time model download. deploy/README.md explains each
+# setting and how to verify with `python -m llmguard audit`.
+#
+# Main entry points:
+#   docker compose -f deploy/docker-compose.yml up -d        # hardened serve
+#   docker compose -f deploy/docker-compose.yml down
+#   OLLAMA_PORT=11436 docker compose ... up -d                # if native Ollama still owns 11434
+#
+# Reads/writes: named volume `ollama-models` (mounted read-only here), a 16 MiB tmpfs at
+# /home/ollama for Ollama's key pair, tmpfs /tmp. Reads seccomp-ollama.json (the syscall
+# allowlist). Nothing from the host filesystem.
+#
+# Rules and invariants: never add a bind mount of $HOME or the project; never publish on
+# 0.0.0.0; never set OLLAMA_ORIGINS=*. The pull override is the only place the volume is
+# writable, and only while you run it.
+#
+# Tests: none automated (llmguard's tests never run Docker). Verify by hand: README step 5.
+#
+# Gotchas:
+# - OLLAMA_HOST=0.0.0.0 inside the container is required for the port publish to work; it is
+#   NOT exposed to the LAN because the host side of the mapping is 127.0.0.1.
+# - On older Docker Engines, ports published from an `internal: true` network were not
+#   reachable from the host. If `curl 127.0.0.1:11434/api/version` fails after `up`, see
+#   README "Egress block did not take"; do not just delete `internal: true` without reading it.
+# - The container user is 10001; the volume content is created by the pull override under
+#   the same UID so the read-only serve can read it.
+# - GPU: see the commented block; it needs the NVIDIA Container Toolkit (or ROCm image).
+# - seccomp: the profile is an ALLOWLIST, not unconfined. CUDA works through ioctl/mmap, both
+#   allowed. If a syscall is wrongly ERRNO'd, add that one syscall (see seccomp-ollama.md); never
+#   fall back to seccomp=unconfined. Run deploy/preflight.(ps1|sh) before `up` to refuse starting
+#   on an escape-prone host (docker.sock mounted, --privileged, dangerous caps, host network).
+
+name: llmguard-ollama
+
+services:
+  ollama:
+    # Pin to the exact release `python -m llmguard audit` reported as above the CVE floor.
+    image: ${OLLAMA_IMAGE:-ollama/ollama:0.40.3}
+    container_name: llmguard-ollama
+    restart: unless-stopped
+
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+      - /home/ollama:size=16m,uid=10001,gid=10001,mode=0700
+    volumes:
+      - ollama-models:/models:ro
+    environment:
+      HOME: /home/ollama
+      OLLAMA_MODELS: /models
+      OLLAMA_HOST: 0.0.0.0:11434          # container-internal; host side below is loopback only
+      OLLAMA_ORIGINS: ""                   # no browser origins; the proxy handles Origin anyway
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-5m}
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-1}
+      OLLAMA_MAX_LOADED_MODELS: ${OLLAMA_MAX_LOADED_MODELS:-1}
+
+    ports:
+      - "127.0.0.1:${OLLAMA_PORT:-11434}:11434"
+
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      # Seccomp syscall allowlist (NOT unconfined). Path is relative to this compose file's
+      # directory. Derived from moby's default profile; see seccomp-ollama.md. `python -m
+      # llmguard audit` flags container.seccomp (high) if this is ever set to unconfined.
+      - seccomp=./seccomp-ollama.json
+    # Runtime hardening (non-swarm compose honours these directly)
+    mem_limit: ${OLLAMA_MEM:-12g}
+    memswap_limit: ${OLLAMA_MEM:-12g}
+    pids_limit: 256
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 4096
+    stop_grace_period: 20s
+
+    networks:
+      - isolated
+
+    healthcheck:
+      # The image has no curl; the ollama binary itself can hit the local API.
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+    # ---- GPU variant: uncomment ONE of the blocks below.
+    # NVIDIA (requires nvidia-container-toolkit on the host):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+    #
+    # AMD ROCm (use image ollama/ollama:<tag>-rocm, add the device nodes, keep cap_drop ALL):
+    # devices:
+    #   - /dev/kfd
+    #   - /dev/dri
+    # group_add:
+    #   - video
+    #   - render
+
+volumes:
+  ollama-models:
+
+networks:
+  isolated:
+    internal: true          # no default route: the runner cannot phone home or exfiltrate
+    driver: bridge

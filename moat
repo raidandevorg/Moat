@@ -1,0 +1,13 @@
+#!/bin/sh
+# Category: launcher (Linux, macOS, Git Bash).
+# Purpose: `moat scan MODEL` and every other llmguard subcommand, without installing anything.
+# Where it fits: runs `python -m llmguard` from this folder; moat.cmd is the Windows twin.
+# Main entry points: moat SUBCOMMAND [ARGS]; the exit code is llmguard's own.
+# Reads/writes: sets PYTHONPATH for the child process only.
+# Rules: keep the caller's current folder, so relative paths work.
+# Tests: none automated; run by hand.
+# Gotchas: uses python3 when there is one that runs, else python (Windows has a python3 stub that does not).
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+py=python
+python3 -c "" >/dev/null 2>&1 && py=python3
+PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec "$py" -m llmguard "$@"

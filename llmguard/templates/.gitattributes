@@ -1,0 +1,3 @@
+# Template bytes matter (diffed and copied into Modelfiles): never convert line endings.
+*.jinja -text
+*.gotmpl -text

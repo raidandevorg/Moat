@@ -1,0 +1,19 @@
+Moat (llmguard)
+Copyright 2026 The Moat authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+llmguard/templates/ holds reference copies of chat templates published by the model
+families' authors, used only to compare a model's template with the publisher's. See
+llmguard/templates/README.md for each file's source. They remain under their
+publishers' terms:
+
+- Qwen (Alibaba Cloud): Apache License 2.0.
+- Mistral (Mistral AI): Apache License 2.0.
+- Phi (Microsoft): MIT License.
+- Llama 3 / Llama 3.1 (Meta): Llama 3 and Llama 3.1 are licensed under the Llama 3 /
+  Llama 3.1 Community License, Copyright (c) Meta Platforms, Inc. All Rights Reserved.
+  https://www.llama.com/llama3_1/license/
+- Gemma (Google): Gemma is provided under and subject to the Gemma Terms of Use found
+  at https://ai.google.dev/gemma/terms
+- The Ollama Go-template forms (*.gotmpl) come from the Ollama model library.

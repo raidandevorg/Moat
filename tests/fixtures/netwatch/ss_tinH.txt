@@ -1,0 +1,4 @@
+ESTAB 0      0      192.168.1.20:52900 203.0.113.7:443
+	 cubic wscale:7,7 rto:204 rtt:20.5/5 mss:1448 cwnd:10 bytes_sent:1600 bytes_acked:1500 bytes_received:9000 segs_out:12 segs_in:14
+ESTAB 0      0      127.0.0.1:11434 127.0.0.1:51000
+	 cubic wscale:7,7 rto:201 rtt:0.05/0.02 bytes_acked:548 bytes_received:1240

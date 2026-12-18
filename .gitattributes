@@ -1,0 +1,4 @@
+# Category: git settings. Purpose: keep launchers runnable on their own system whatever core.autocrlf says.
+moat text eol=lf
+*.sh text eol=lf
+*.cmd text eol=crlf

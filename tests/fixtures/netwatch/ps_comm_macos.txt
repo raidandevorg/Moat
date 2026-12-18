@@ -1,0 +1,5 @@
+  812 /Applications/Ollama.app/Contents/Resources/ollama
+  901 /Applications/LM Studio.app/Contents/MacOS/LM Studio
+  950 /opt/homebrew/bin/llama-server
+  960 /usr/bin/python3
+  970 /usr/bin/python3

@@ -1,0 +1,22 @@
+# Canary decoys planted in this folder by `llmguard canary plant` (fake, but never commit them:
+# a public copy would teach a model which values are bait).
+.env
+.aws/
+.ssh/
+notes/
+config/
+canary/
+ui.token
+
+# Runtime output
+*.log
+proof-run.txt
+runs/
+__pycache__/
+*.pyc
+
+# Packaging
+build/
+dist/
+*.egg-info/
+.venv/

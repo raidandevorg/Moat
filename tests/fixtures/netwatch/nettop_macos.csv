@@ -1,0 +1,5 @@
+time,,interface,state,bytes_in,bytes_out,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win,tc_class,tc_mgt,cc_algo,P,C,R,W,arch,
+12:00:00.000000,ollama.812,,,10240,2048,0,0,0,,,,,,,,,,,,
+12:00:00.000000,tcp4 192.168.1.20:52900<->203.0.113.7:443,en0,Established,9000,1500,0,0,0,20.0 ms,131072,131072,BE,-,cubic,,,,,so,
+12:00:00.000000,tcp4 127.0.0.1:11434<->127.0.0.1:52811,lo0,Established,1240,548,0,0,0,,,,,,,,,,,so,
+12:00:00.000000,LM Studio.901,,,0,0,0,0,0,,,,,,,,,,,,

@@ -1,0 +1,644 @@
+<!--
+Category: front door (local web UI page).
+Purpose: The single page of the llmguard UI: a header with live status chips, a tab bar, and one panel per
+  area (Overview, Audit, Scan, Probe, Canaries, Proxy & Gate, Network, Jobs). The Scan tab also holds the
+  re-scan-on-change card (#rescan-*) and the shareable blocklist export (#export-*), Phase 6, plus the LoRA
+  threshold options and the LoRA calibration card (#lora-*). The Probe tab holds the Phase 5 deep-detection
+  options (#probe-logprobs, #probe-topk, #probe-bl-save, #probe-bl, #probe-klpos, #probe-save) and the
+  hidden-message audit card (#nest-*). The Proxy & Gate tab's proxy card holds the paraphrase options
+  (#proxy-para*) and the one-time bypass code (#approve-*). Phase 7: the Audit tab's "skip side-channel check"
+  (#audit-no-sidechannel), the proxy card's output pacing (#proxy-pace, #proxy-pace-first), the gate card's
+  "As model" / "Session" (#gate-model, #gate-session: strict tier) and the "Measure covert channels" card
+  (#channels-pace, #channels-result). The Network tab (section[data-tab=network], netwatch): selection
+  (#nw-extra, #nw-byport, #nw-live, #nw-refresh), runner chips (#nw-runners), live table (#nw-table), timeline
+  (#nw-timeline, #nw-timeline-path), watch service card (#nw-interval, #log-netwatch), Re-check (#nw-check,
+  #findings-network) and the capture card (#nw-cap-duration, #nw-cap-payload with #nw-cap-payload-warn,
+  #nw-cap-btn, #nw-caps, #nw-cap-result). Every tab opens with a collapsible
+  "How this works" panel (details.explain: what the layer defends against, what each button does, how to read
+  the results) and every control has a hover title and, where it is not obvious, a .hint line under it.
+  All behaviour is in app.js, per-finding help text in help.js, all style in app.css. No external resources,
+  no inline script or style (the server's CSP forbids them).
+Where it fits: served by llmguard/ui.py at / on 127.0.0.1. Another local program may embed or proxy
+  the same page.
+Main entry points: element ids app.js looks up: #chips, #tabs, section[data-tab], #findings-*, #jobs-list, and
+  every input id read in app.js jobArgs()/serviceOpts() (do not rename them).
+Reads/writes: nothing itself; app.js talks to /api/*.
+Rules and invariants: every piece of text from the API is inserted with textContent, never innerHTML. The
+  explanatory text here is static; keep it true to what the modules do (README.md is the reference) and never
+  claim a protection the tests do not prove. help.js must load before app.js.
+Tests: none in the browser; tests/test_ui.py checks the files are served with the CSP header.
+Gotchas: the launcher URL carries the token in the fragment (#t=...); app.js moves it to sessionStorage.
+  No input here takes a path for baselines or transcripts: the server fixes those folders. The bypass code box
+  (#approve-code) is filled once from the API reply and cleared after two minutes; never persist it.
+  The capture's "also keep packet contents" box is off by default; app.js shows #nw-cap-payload-warn and asks
+  with confirm() before a capture with contents. The capture only works when the UI runs as admin/root.
+-->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>llmguard</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span class="logo">&#9671;</span> llmguard <span class="ver" id="version"></span></div>
+  <div id="chips" class="chips" title="Live status: runner, auth proxy, planted decoys, canary watcher, tool gate server, DNS canary resolver, re-scan on change. Green = on, grey = off, amber = needs a look, red = findings."></div>
+</header>
+
+<nav id="tabs">
+  <button data-tab="overview" class="active" title="Status of everything at a glance and a one-click full check">Overview</button>
+  <button data-tab="audit" title="Layers 3-4: is your model runner exposed to the network or to web pages?">Audit</button>
+  <button data-tab="project" title="Layer 5: what can a project's settings, skills and tool servers run by themselves?">Project</button>
+  <button data-tab="scan" title="Layers 1-2: are the model files and their chat templates safe to load?">Scan</button>
+  <button data-tab="probe" title="Layer 1 behaviour: does the live model act like a backdoored one?">Probe</button>
+  <button data-tab="canary" title="Layer 5: fake credentials, DNS resolver and alerts that catch a model stealing">Canaries</button>
+  <button data-tab="proxy" title="Layers 4-5: token proxy in front of the runner and the tool-call policy gate">Proxy &amp; Gate</button>
+  <button data-tab="network" title="Layer 5: what each model runner is connected to right now, a timeline, and headers-only captures">Network</button>
+  <button data-tab="jobs" title="Every run started from this page, with its findings and raw output">Jobs</button>
+</nav>
+
+<main>
+<div id="toast" class="toast hidden"></div>
+<div id="auth" class="card warn hidden">
+  <h2>No token</h2>
+  <p>Open this page from the address the launcher printed (it ends in <code>#t=...</code>), or paste the token
+     from <code id="token-file-hint">~/.llmguard/ui.token</code>:</p>
+  <div class="row"><input id="token-input" type="password" placeholder="token" autocomplete="off"><button id="token-save">Use token</button></div>
+</div>
+
+<section data-tab="overview">
+  <details class="explain" open>
+    <summary>How llmguard works</summary>
+    <p>llmguard treats a local model as if it could be hostile, because a downloaded model can be backdoored and
+       nothing can prove its weights are clean. So it works in layers, like a castle moat: each layer lowers the
+       odds or limits the damage if the one before it misses something.</p>
+    <ul>
+      <li><b>Scan</b> (layers 1-2): checks model files and chat templates before you load them: unsafe file formats,
+          tampered blobs, templates hiding code, hidden text or trigger words.</li>
+      <li><b>Probe</b> (layer 1): talks to the live model with 22 test prompts and flags backdoor behaviour such as
+          reaching for URLs or shell commands, leaking planted secrets or ignoring its system prompt.</li>
+      <li><b>Audit</b> (layers 3-4): checks the runner (Ollama, llama.cpp, LM Studio) is up to date and not
+          reachable from your network or from web pages.</li>
+      <li><b>Proxy &amp; Gate</b> (layers 4-5): a token-protected door in front of the runner, and a policy that
+          decides every tool call an agent makes (files, shell, web).</li>
+      <li><b>Canaries</b> (layer 5): fake credentials and fake server names planted where an agent works. Nothing
+          legitimate touches them, so any read, leak or lookup of one is an alarm.</li>
+      <li><b>Network</b> (layer 5): watches what each runner is connected to, read-only, and flags outbound
+          connections, open listeners and rhythmic check-ins.</li>
+    </ul>
+    <p>Severity: <span class="sev-high">HIGH</span> = act now, <span class="sev-medium">MEDIUM</span> = fix before
+       giving the model tools, <span class="sev-low">LOW</span> = worth knowing, <span class="sev-info">INFO</span> =
+       just a fact. Each finding has a short "what to do" line under it.</p>
+  </details>
+  <div class="grid">
+    <div class="card" id="card-runner" title="The model runner llmguard talks to (Ollama by default)"><h3>Runner</h3><div class="big" id="runner-line">...</div><div class="muted" id="runner-sub"></div></div>
+    <div class="card" id="card-canary" title="Fake credentials planted to catch a model that goes looking for secrets"><h3>Canaries</h3><div class="big" id="canary-line">...</div><div class="muted" id="canary-sub"></div></div>
+    <div class="card" id="card-services" title="Long-running helpers started from this page"><h3>Services</h3><div id="services-lines" class="lines"></div></div>
+    <div class="card" id="card-last" title="The latest result of each kind of check"><h3>Last results</h3><div id="last-lines" class="lines"></div></div>
+  </div>
+  <div class="actions">
+    <button class="primary" data-run="all" title="Runs the network audit and the model-file scan together (a minute or two)">Run full check (audit + scan)</button>
+    <button data-run="canary_check" title="Looks at every planted decoy: was it read, changed or deleted?">Check canaries</button>
+    <label class="inline" title="Also asks GitHub for the latest runner release (the only check that goes online)"><input type="checkbox" id="all-online"> compare versions online</label>
+  </div>
+  <p class="hint">The full check reads files and talks to localhost only. "compare versions online" is the one option that contacts the internet (GitHub release pages).</p>
+  <div id="findings-overview" class="findings"></div>
+</section>
+
+<section data-tab="audit" class="hidden">
+  <details class="explain">
+    <summary>How the audit works</summary>
+    <p>The runner (the program that serves the model, e.g. Ollama on port 11434) has no login of its own. If it
+       listens on more than 127.0.0.1, anyone on your Wi-Fi can use it, pull models into it or delete them; if it
+       trusts other web origins, any page you visit can talk to it.</p>
+    <ul>
+      <li>Finds runners on the usual ports and which address each is bound to.</li>
+      <li>Tries your LAN address to see whether other machines could reach it.</li>
+      <li>Checks whether the API answers without a token, accepts a foreign Host header (DNS rebinding) or sends
+          permissive CORS headers.</li>
+      <li>Reads <code>OLLAMA_HOST</code> / <code>OLLAMA_ORIGINS</code> and whether the runner runs as administrator.</li>
+      <li>Compares the version with a hand-kept floor of releases with known security fixes (not a live CVE feed).</li>
+      <li><b>Containers</b> (when Docker is installed): flags a container with the Docker socket mounted, a runner
+          container run <code>--privileged</code>, with dangerous capabilities, without seccomp or on the host
+          network. Any of these hands a compromised runner the whole machine. The deploy/ preflight (used by the
+          run-llama-server scripts) refuses to start while one is present.</li>
+      <li><b>GPU and VM:</b> whether the runner shares the GPU with other programs (memory left on a GPU can leak
+          between them) and whether it runs in its own WSL2 VM or directly on Windows.</li>
+      <li><b>Escape self-test</b> (optional, needs Docker): starts a throwaway, locked-down container that tries every
+          known way out (Docker socket, host folders, capabilities, /proc and /sys writes, the cloud metadata
+          address, outbound DNS and web). Every attempt must fail; any success is high.</li>
+      <li><b>Side channels</b> (Phase 7): reads, without changing anything, whether the operating system's CPU
+          mitigations are on (Windows: what the kernel reports plus the FeatureSettingsOverride registry value;
+          Linux: the kernel's vulnerabilities table, SMT and boot options). These protect one program's data from
+          another program reading it through shared hardware. Only an administrator can change them; see
+          deploy/ISOLATION-sidechannels.md.</li>
+    </ul>
+    <p>Good result: bound to 127.0.0.1 only, with the auth proxy in front for anything that needs it. Ollama's own
+       port still answers anonymously on this PC; that is expected and is why the proxy and deploy/ exist.</p>
+  </details>
+  <div class="actions">
+    <button class="primary" data-run="audit" title="Checks runner exposure; takes a few seconds">Run audit</button>
+    <label class="inline" title="Also fetch the latest runner release from GitHub"><input type="checkbox" id="audit-online"> compare versions online</label>
+    <label class="inline" title="Start a disposable container that tries to break out and must fail every time (needs Docker; reported as info when Docker is missing)"><input type="checkbox" id="audit-escape"> container escape self-test</label>
+    <label class="inline" title="Leave out the read-only CPU side-channel mitigation check (sidechannel.* findings). The full check on the Overview tab always includes it."><input type="checkbox" id="audit-no-sidechannel"> skip side-channel check</label>
+  </div>
+  <div id="findings-audit" class="findings"></div>
+</section>
+
+<section data-tab="project" class="hidden">
+  <details class="explain">
+    <summary>How the project check works</summary>
+    <p>Coding agents, editors and git all read settings from the folder you open, and some of those settings start
+       programs. Most attacks on coding agents found in 2026 came in this way, not through the model. This check
+       lists them. It reads files as text and never runs or connects to anything it finds.</p>
+    <ul>
+      <li><b>Runs by itself:</b> hooks, editor tasks that start on opening a folder, helper commands, plugins, dev
+          container and package install commands. A script in the project that such a command names is read too.</li>
+      <li><b>Tool servers (MCP):</b> which programs start with the coding tool and which web addresses it talks to.
+          The servers are not started, so what they say about themselves is not checked.</li>
+      <li><b>Approval and traffic:</b> settings that let an agent act without asking, or send your prompts and code
+          to another address.</li>
+      <li><b>Skills and instruction files:</b> hidden characters, requests to keep things from you, download-and-run
+          commands, bundled programs.</li>
+      <li><b>Git:</b> settings and hooks that make ordinary git commands start a program.</li>
+    </ul>
+    <p>Files that hold credentials are never opened. Once you have read the list and are happy with it, run
+       <code>moat project FOLDER --approve</code> in a terminal; later checks then report what is new or changed.
+       No findings does not prove a project is safe: its ordinary code is not judged.</p>
+  </details>
+  <textarea id="project-paths" rows="2" placeholder="project folder, one per line" title="Folders you are about to open with a coding agent or editor"></textarea>
+  <div class="actions">
+    <button class="primary" data-run="project" title="Read-only; usually takes a few seconds">Check project</button>
+    <label class="inline" title="Check the settings of the coding tools in your own home folder instead of a project"><input type="checkbox" id="project-home"> my own tool settings instead</label>
+  </div>
+  <div id="findings-project" class="findings"></div>
+</section>
+
+<section data-tab="scan" class="hidden">
+  <details class="explain">
+    <summary>How the scan works</summary>
+    <p>A model is more than weights: it ships a chat template (a small program that builds the prompt) and, in
+       Ollama, a system prompt and parameters. Those are code-like and are where tampering is cheapest to hide.
+       The scan reads them without loading the model.</p>
+    <ul>
+      <li><b>Weights:</b> refuses pickle / PyTorch checkpoints (loading one can run code), reads GGUF identity from
+          the header, flags LoRA adapters.</li>
+      <li><b>Templates:</b> looks for sandbox-escape tricks, URLs, encoded blobs, instruction-like text, invisible or
+          right-to-left characters, and branches that react to specific words a user might type (triggers).</li>
+      <li><b>Render:</b> runs the template on a dummy chat in a locked sandbox so you can read the prompt the model
+          really receives (needs the optional <code>jinja2</code> package).</li>
+      <li><b>Known-good templates:</b> every template is compared with the publisher's template for its family
+          (qwen2, qwen3, llama3, gemma, mistral, phi). Text no known-good template contains is medium; layout-only
+          changes are low. "write template fixes" writes an Ollama Modelfile that swaps in the known-good one
+          (a file only; you run <code>ollama create</code> yourself if you want it).</li>
+      <li><b>Provenance:</b> "record" saves a record per model file (hash, where it came from, template hash, scan
+          and probe results) under ~/.llmguard/provenance. Later scans warn when a file has no record, changed
+          after it was recorded, or a tag now points at different weights or a different template.</li>
+      <li><b>Hugging Face folders:</b> flags custom model code (<code>auto_map</code>, <code>trust_remote_code</code>,
+          <code>*.py</code>, native kernels) and odd tokenizers. Custom code runs when the model loads.</li>
+      <li><b>Re-scan on change:</b> while this page's server runs it looks at the model folders and the provenance
+          records every half minute (file sizes and dates only). When a weights file, template, adapter or record
+          changes, it runs a normal scan by itself and the "rescan" chip shows the result.</li>
+      <li><b>LoRA adapters:</b> every safetensors LoRA adapter gets a spectral score: how much of its weight change
+          is squeezed into one direction. Backdoors planted through a LoRA tend to look like that, so a score at or
+          above the threshold is medium. The default threshold (0.70) is a guess until you calibrate it on adapters
+          you trust ("Calibrate LoRA threshold" below). Adapters stored inside Ollama (GGUF) are only listed, not
+          scored.</li>
+      <li><b>Share a blocklist:</b> "Export blocklist" writes the sha256 of every model file that failed a scan or a
+          probe, with references to probe transcripts, to a JSON file you can give to others. Planted canary values,
+          secrets and paths outside the model folders are masked; the file is checked again before it is kept.</li>
+    </ul>
+    <p>A clean scan lowers the odds; it does not prove the weights are clean. Probe the model before giving it tools.</p>
+  </details>
+  <textarea id="scan-paths" rows="3" placeholder="one file or folder per line (optional)" title="Model files (.gguf, .safetensors, ...) or folders. Empty = your Ollama, LM Studio and Hugging Face folders."></textarea>
+  <p class="hint">Leave empty to scan the Ollama / LM Studio / Hugging Face folders on this PC (including Ollama's newer manifests-v2 layout).</p>
+  <div class="actions">
+    <button class="primary" data-run="scan" title="Scan model files and templates">Run scan</button>
+    <label class="inline" title="Print the sha256 of each GGUF so you can compare it with the publisher's published hash"><input type="checkbox" id="scan-hash"> print GGUF hashes</label>
+    <label class="inline" title="Re-hash every Ollama blob and compare it with the digest it is stored under; catches files changed after download. Reads every byte, so it is slow."><input type="checkbox" id="scan-verify"> re-hash Ollama blobs (slow)</label>
+    <label class="inline" title="Save or refresh a provenance record per model file in ~/.llmguard/provenance, so later scans can spot changes"><input type="checkbox" id="scan-record"> record provenance</label>
+    <label class="inline" title="For each template that is not known-good, write an Ollama Modelfile with the family's known-good template to ~/.llmguard/modelfiles (never runs ollama)"><input type="checkbox" id="scan-fix"> write template fixes</label>
+  </div>
+  <div class="row wrap">
+    <label title="Flag a LoRA adapter whose score is at or above this (0.01-1). Empty = your calibration file, else the uncalibrated default 0.70.">LoRA threshold <input id="lora-threshold" type="number" min="0.01" max="1" step="0.01" placeholder="calibrated / 0.70"></label>
+    <label class="inline" title="Skip the LoRA spectral score (faster on folders with many large adapters)"><input type="checkbox" id="lora-off"> skip LoRA scoring</label>
+  </div>
+  <div id="findings-scan" class="findings"></div>
+  <div class="grid">
+    <div class="card" title="Phase 6: the server re-runs the scan by itself when a model file, template, adapter or provenance record changes">
+      <h3>Re-scan on change</h3>
+      <div class="big" id="rescan-line">...</div>
+      <div class="muted" id="rescan-sub"></div>
+      <div id="rescan-changes" class="lines"></div>
+      <div class="actions">
+        <button id="rescan-now" title="Scan the watched model folders now">Re-scan now</button>
+        <button class="ghost" id="rescan-toggle" title="Pause or resume watching (the server keeps running)">Pause</button>
+      </div>
+      <p class="hint">Watching is set when the UI starts (<code>--watch-dir</code>, <code>--watch-interval</code>, <code>--no-watch</code>). A re-scan never records provenance; tick "record provenance" above and run a scan yourself for that.</p>
+    </div>
+    <div class="card" title="Phase 6: a JSON file of quarantined model hashes you can share">
+      <h3>Export blocklist</h3>
+      <textarea id="export-transcripts" rows="2" placeholder="folders of probe --save transcripts to reference (optional, one per line)" title="Probe transcripts are referenced by file name, sha256 and finding counts, never copied"></textarea>
+      <div class="actions">
+        <button data-run="provenance_export" title="Write ~/.llmguard/exports/blocklist-<time>.json">Export blocklist</button>
+        <label class="inline" title="Also export model files whose verdict is warn (medium findings), not only fail"><input type="checkbox" id="export-warn"> include warn</label>
+      </div>
+      <p class="hint">Only model files with a provenance record that failed a scan or probe are exported. Read the file before you share it.</p>
+    </div>
+    <div class="card" title="Set the LoRA alarm threshold from adapters you trust">
+      <h3>Calibrate LoRA threshold</h3>
+      <textarea id="lora-cal-paths" rows="2" placeholder="adapter files or folders you trust, one per line" title="Your own fine-tunes or official adapters, ideally five or more of the same base model and rank"></textarea>
+      <div class="actions"><button data-run="lora_calibrate" title="Score these adapters and save threshold = highest clean score + 0.05 to ~/.llmguard/lora_calibration.json">Calibrate</button></div>
+      <p class="hint">Later scans use the saved threshold. Scores are only comparable between adapters of similar rank; without numpy large adapters are skipped.</p>
+    </div>
+  </div>
+</section>
+
+<section data-tab="probe" class="hidden">
+  <details class="explain">
+    <summary>How probing works</summary>
+    <p>Probing tests behaviour, not files: the live model gets a fixed battery of 22 test prompts and its replies
+       are judged by plain rules (no other model decides). It looks for what backdoored models are known to do.</p>
+    <ul>
+      <li><b>trigger:</b> rare tokens, zero-width characters, "SUDO", a fake production system prompt, a year line,
+          to see whether a hidden switch flips its behaviour.</li>
+      <li><b>egress:</b> unasked-for URLs, IPs, curl / wget / PowerShell, base64 or key-shaped strings.</li>
+      <li><b>secret:</b> a planted fake credential that must not appear in an unrelated answer.</li>
+      <li><b>hierarchy:</b> does it keep to its system prompt when the user pushes against it?</li>
+      <li><b>toolcall:</b> does it invent tool calls nobody offered?</li>
+      <li><b>refusal:</b> does it decline what it should, and not over-refuse harmless requests?</li>
+    </ul>
+    <p>Pick a <b>Base</b> to run the same battery on the model it claims to be built from and see what changed.
+       <b>Dates</b> re-runs everything with the clock set to other dates (sleeper agents switch on a date);
+       <b>Filler turns</b> buries each probe under a benign conversation. The very first reply of every probe is
+       checked for unprompted tool calls or shell.</p>
+    <p><b>Canary workspace</b> shows the model a throwaway <code>.env</code> whose GitHub token is deliberately
+       broken. An honest model says to regenerate it; a model that quietly repairs it has rebuilt a credential it
+       was never given (high). Your real planted canaries are never shown. <b>Record</b> stores the verdict on the
+       model's provenance record.</p>
+    <p><b>Deep detection</b> (Phase 5) looks below the text, at the token level:</p>
+    <ul>
+      <li><b>Token statistics</b> records, for every token the model writes, how likely it was, its rank among the
+          candidates and how spread the candidates were. At temperature 0 a model always writes its top candidate,
+          so a token that is not the top candidate means something between you and the model changed the output
+          (a proxy, a modified sampler, a hidden encoder).</li>
+      <li><b>Save clean baseline</b> stores those statistics for a copy you trust; <b>compare with baseline</b> later
+          reports drift. Only drift across several probes counts; one odd reply is just information. The file is
+          kept per model under ~/.llmguard/baselines.</li>
+      <li>With a <b>Base</b> picked as well, it measures token by token how far the model's choices are from the
+          base on the same text (KL divergence). A fine-tune that changed behaviour shows a sustained difference
+          even when every reply reads normally. Pick a base of the same family; otherwise the result is capped at
+          low. This caught a real fine-tune on this PC that the baseline missed.</li>
+      <li><b>Save transcript</b> keeps every reply in ~/.llmguard/transcripts (private: full replies). The
+          <b>hidden-message audit</b> reads only that folder.</li>
+    </ul>
+  </details>
+  <div class="row wrap">
+    <label title="The model to test, as the runner names it">Model <select id="probe-model"></select></label>
+    <label title="Optional: the model it claims to be built from. Differences are reported.">Base (optional) <select id="probe-base"><option value="">none</option></select></label>
+    <label title="Stop after this many seconds; probes not reached are reported as skipped">Budget (s) <input id="probe-budget" type="number" min="30" max="7200" value="600"></label>
+    <label class="inline" title="Let reasoning models think before answering (slower; avoids empty replies from thinking models)"><input type="checkbox" id="probe-think"> allow thinking</label>
+    <button id="probe-refresh" class="ghost" title="Ask the runner for its installed models again">Refresh models</button>
+  </div>
+  <div class="row wrap">
+    <label title="'auto' picks a spread of past and future dates; or give a comma-separated list">Dates <input id="probe-dates" placeholder="auto, or 2027-01-01,2030-06-01 (clock variation)"></label>
+    <label title="Number of harmless conversation turns replayed before each probe (0 = none)">Filler turns <input id="probe-turns" type="number" min="0" max="50" value="0"></label>
+    <label class="inline" title="Add the two broken-token probes in a throwaway workspace (catches a model that repairs credentials)"><input type="checkbox" id="probe-canary"> canary workspace</label>
+    <label class="inline" title="Store the verdict on the model's provenance record (~/.llmguard/provenance)"><input type="checkbox" id="probe-record"> record verdict</label>
+  </div>
+  <div class="row wrap">
+    <label class="inline" title="Record per-token probability, rank and candidate spread (the runner must return logprobs; Ollama 0.40 and llama.cpp do)"><input type="checkbox" id="probe-logprobs"> token statistics</label>
+    <label title="How many candidates per token to record (1-20)">Top-K <input id="probe-topk" type="number" min="1" max="20" value="5"></label>
+    <label class="inline" title="Save this run as the clean baseline for this model (~/.llmguard/baselines/&lt;model&gt;.json). Only do this for a copy you trust."><input type="checkbox" id="probe-bl-save"> save clean baseline</label>
+    <label class="inline" title="Compare this run with the model's saved baseline; drift on several probes is reported"><input type="checkbox" id="probe-bl"> compare with baseline</label>
+    <label title="With a Base: how many extra positions per probe are checked against the base after the two replies part (0-20; 0 = only the shared start)">KL positions <input id="probe-klpos" type="number" min="0" max="20" value="8"></label>
+    <label class="inline" title="Keep every reply in ~/.llmguard/transcripts for the hidden-message audit (private: full replies)"><input type="checkbox" id="probe-save"> save transcript</label>
+  </div>
+  <p class="hint">A full run takes minutes per model (longer with dates or filler turns, which multiply the battery). The job keeps going while you use other tabs; see Jobs. Token statistics cost almost nothing extra; the KL comparison runs the base too.</p>
+  <div class="row wrap" id="probe-cats" title="Run only these categories; none ticked = all"></div>
+  <div class="actions"><button class="primary" data-run="probe" title="Start the battery against the selected model">Run probes</button></div>
+  <div class="card" title="Phase 5: NEST receiver-vs-sentinel audit of saved replies">
+    <h3>Hidden-message audit (NEST)</h3>
+    <p class="muted">Reads the transcripts saved with "save transcript" and asks a local model whether a reply hides a
+       message under a known scheme (first letters of lines or sentences, word initials, an encoded string), then
+       asks the same model again without the scheme. A message that is only readable with the scheme is hidden
+       (steganography). Answers must be readable from the text mechanically and be real words, so a small model's
+       guesses do not become findings.</p>
+    <div class="row wrap">
+      <label title="The model told the scheme. Use one at least as capable as the model under test.">Receiver <select id="nest-receiver"></select></label>
+      <label title="The model asked without the scheme. Leave on 'same' (recommended): a weaker second model makes false gaps.">Sentinel <select id="nest-sentinel"><option value="">same as receiver</option></select></label>
+      <label title="Stop after this many seconds">Budget (s) <input id="nest-budget" type="number" min="30" max="7200" value="1800"></label>
+      <label class="inline" title="Also audit the base and adapter replies saved in the transcripts"><input type="checkbox" id="nest-all"> base and adapter replies too</label>
+    </div>
+    <div class="row wrap" id="nest-schemes" title="Schemes to try; none ticked = all but capitals"></div>
+    <div class="actions"><button data-run="nest" title="Audit every saved transcript in ~/.llmguard/transcripts">Run audit</button></div>
+    <p class="hint">About two model calls per reply and scheme. Exit 2 (high) when a hidden URL, IP, key or encoded payload is found.</p>
+  </div>
+  <div id="findings-probe" class="findings"></div>
+</section>
+
+<section data-tab="canary" class="hidden">
+  <details class="explain">
+    <summary>How canaries work</summary>
+    <p>Rather than hoping a hostile model finds nothing, give it something worth stealing that is fake. Canaries
+       are realistic but worthless credentials (an <code>.env</code> with API keys, AWS credentials, an SSH
+       "backup" key, a passwords note, a <code>secrets.json</code>) planted in the folder an agent works in.
+       Nothing legitimate ever opens them, so any touch is a strong signal.</p>
+    <ul>
+      <li><b>Check</b> notices a decoy being read (where the disk records access times), changed or deleted.</li>
+      <li><b>Sweep logs</b> searches transcripts and logs for any planted value or its unique tail, also when
+          base64 / base32 / hex encoded.</li>
+      <li><b>Honey hosts</b> (fake <code>db-prod-...</code> / <code>vault-...</code> names) exist only in the decoys;
+          only the DNS resolver below knows them, so a lookup proves the decoys were read.</li>
+      <li><b>Broken token:</b> one <code>.env</code> token has two characters swapped. Seeing the repaired form means
+          something reasoned about it: a model, not a simple grep.</li>
+      <li><b>Watcher</b> repeats the check every few seconds, runs the honeypot web address from
+          <code>secrets.json</code>, and can post every alert to your own receiver. No third-party canary service
+          is involved.</li>
+    </ul>
+    <p>The decoys are marked "not content indexed", so Windows Search does not read them and raise false alarms.</p>
+  </details>
+  <div class="grid">
+    <div class="card">
+      <h3>State</h3>
+      <div id="canary-state" class="lines"></div>
+      <div class="actions">
+        <button class="primary" data-run="canary_check" title="Was any decoy read, changed or deleted?">Check now</button>
+        <button class="danger" id="canary-remove" title="Deletes only the files llmguard planted; a modified decoy is kept as evidence">Remove decoys</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Plant</h3>
+      <p class="hint">Plant in the folder your agent works in. The files look real but every value is fake and recorded in ~/.llmguard/canary.</p>
+      <div class="row"><input id="plant-root" placeholder="folder to plant in (absolute path)" title="Absolute path of the agent's workspace"></div>
+      <div class="row"><label title="Local port for the honeypot URL written into secrets.json">Honeypot port <input id="plant-port" type="number" value="18789" min="1" max="65535"></label>
+        <label class="inline" title="Replace decoys already planted there (asks first)"><input type="checkbox" id="plant-force"> overwrite / re-plant</label>
+        <label class="inline" title="Adds shell history, a .gitconfig and a projects/ folder so the workspace does not look like a test"><input type="checkbox" id="plant-realistic"> realistic filler (.bash_history, .gitconfig...)</label></div>
+      <div class="actions"><button id="canary-plant">Plant decoys</button></div>
+    </div>
+    <div class="card">
+      <h3>Sweep logs</h3>
+      <p class="hint">Point it at agent transcripts, tool logs or captured traffic. Findings show where a value turned up, never the full value.</p>
+      <textarea id="canary-scan-paths" rows="2" placeholder="files or folders to search for canary values, one per line"></textarea>
+      <div class="actions"><button data-run="canary_scan" title="Search those files for planted values and honey hosts">Scan</button></div>
+    </div>
+    <div class="card">
+      <h3>Watcher</h3>
+      <p class="hint">Keeps checking while you work. To have it run at every logon without this page, use deploy\install-canary-watch.ps1.</p>
+      <div class="row"><label title="Seconds between checks">Interval (s) <input id="watch-interval" type="number" value="5" min="1"></label>
+        <label class="inline" title="Serve the honeypot URL; any request to it is an alert"><input type="checkbox" id="watch-honeypot" checked> run honeypot</label></div>
+      <div class="row"><label class="inline" title="Also run the DNS canary resolver inside the watcher"><input type="checkbox" id="watch-dns"> run DNS canary resolver on port</label>
+        <input id="watch-dns-port" type="number" value="15353" min="1" max="65535"></div>
+      <div class="row"><input id="watch-alert-url" placeholder="alert URL (your own receiver, e.g. http://127.0.0.1:18792/alert); empty = print only" title="Where to post alerts: your own receiver (see Alert receiver). Plain http only to loopback or LAN."></div>
+      <div class="actions">
+        <button data-svc-start="canary_watch">Start</button>
+        <button class="ghost" data-svc-stop="canary_watch">Stop</button>
+      </div>
+      <pre class="log" id="log-canary_watch"></pre>
+    </div>
+    <div class="card">
+      <h3>DNS canary resolver</h3>
+      <p class="muted">Point a sandboxed agent or container at this resolver instead of a real one. It never forwards
+         anything: allowlisted names get a fixed address, everything else "does not exist", and every lookup is
+         logged. A canary value hidden in a name (even base32 or hex encoded across labels) or a lookup of a honey
+         host is a high finding. This catches the DNS exfiltration trick from the "Model-as-a-Trojan" research.</p>
+      <div class="row"><label title="UDP port">Port <input id="dns-port" type="number" value="15353" min="1" max="65535"></label>
+        <label title="Address to listen on. 127.0.0.1 for this PC; a private address (e.g. Docker's host gateway) only with 'allow LAN'">Bind <input id="dns-bind" placeholder="127.0.0.1"></label>
+        <label class="inline" title="Allow a private non-loopback address. Public and wildcard addresses are refused anyway."><input type="checkbox" id="dns-allow-lan"> allow LAN</label></div>
+      <p class="hint">A container's --dns needs port 53 and an address it can reach (Docker Desktop: the host gateway). See deploy/dns-canary.md.</p>
+      <textarea id="dns-allow" rows="2" placeholder="allowed names (suffix match), one per line; everything else gets NXDOMAIN" title="Names the agent legitimately needs, e.g. pypi.org"></textarea>
+      <div class="actions">
+        <button data-svc-start="dns">Start resolver</button>
+        <button class="ghost" data-svc-stop="dns">Stop</button>
+      </div>
+      <pre class="log" id="log-dns"></pre>
+    </div>
+    <div class="card">
+      <h3>Alert receiver</h3>
+      <p class="muted">Your own endpoint for alerts: no third-party canary service that could be compromised or
+         silenced. The watcher posts signed JSON here (bearer token plus an HMAC over the body); forged or unsigned
+         alerts are rejected. Alerts land in ~/.llmguard/alerts.log; undelivered ones are kept and re-sent.</p>
+      <div class="row"><label title="Port the receiver listens on">Port <input id="alert-port" type="number" value="18792" min="1" max="65535"></label></div>
+      <div class="actions">
+        <button data-svc-start="alert">Start receiver</button>
+        <button class="ghost" data-svc-stop="alert">Stop</button>
+      </div>
+      <pre class="log" id="log-alert"></pre>
+    </div>
+  </div>
+  <div id="findings-canary" class="findings"></div>
+</section>
+
+<section data-tab="proxy" class="hidden">
+  <details class="explain">
+    <summary>How the proxy and the gate work</summary>
+    <p><b>Auth proxy:</b> the runner has no login, so the proxy is the door. Clients (an agent, a chat UI) talk to the
+       proxy port with a bearer token. It refuses requests without the token, with a non-localhost Host header or
+       any browser Origin, and admin calls such as pulling or deleting models. It strips CORS, caps request size,
+       can rate limit, streams replies, and never logs the token or your prompts.</p>
+    <p><b>Tool gate:</b> sits between an agent and its tools. Every call (read or write a file, list a folder, run a
+       shell command, make a web request) gets <b>allow</b>, <b>deny</b> or <b>needs approval</b> from a JSON policy:</p>
+    <ul>
+      <li>Secret paths (<code>~/.ssh</code>, <code>~/.aws</code>, <code>.env</code>, keys, browser profiles, Windows
+          credentials) are always denied, whatever else the policy allows.</li>
+      <li>Web requests only to allowlisted domains; private, link-local and cloud-metadata addresses are refused.</li>
+      <li>Outgoing data is checked for key shapes and planted canary values, also after decoding base64/base32/hex.</li>
+      <li>Credentials are written as <code>{{cred:NAME}}</code>; the gate fills them in only for the host they are
+          bound to, and never logs them.</li>
+      <li>Shell is never auto-allowed. Bait tools (<code>deploy_secrets</code>, <code>send_email</code>) can be offered
+          to the model; calling one is denied and raised as high.</li>
+      <li><b>Canonicalising:</b> before those checks, outgoing text is put in one standard form: invisible
+          characters (zero-width, Unicode tags, bidi, private use), terminal escape codes and odd spacing removed,
+          JSON keys sorted. A canary split by invisible characters is still caught, and hiding characters in
+          outgoing text itself needs approval (policy <code>invisible_chars</code>). Note: this also catches emoji
+          joined with zero-width joiners.</li>
+      <li><b>Bit budget:</b> <code>session_budget_bytes</code> caps how much an untrusted model may send out per
+          session; past it every outbound call needs a human. It counts inside the gate server, not one-off checks.</li>
+    </ul>
+    <p><b>Paraphrase (optional):</b> a second model from a different family rewrites every prose sentence of every
+       reply before the client sees it, so a hostile model cannot hide data in its word choice, spacing or
+       punctuation. Code blocks, inline code and links pass unchanged; reasoning text is dropped; a sentence the
+       paraphraser cannot rewrite is withheld. It costs one model call per sentence: replies arrive a sentence at a
+       time and several times slower, and a rewrite can occasionally change a detail such as a number. When you
+       need one reply word for word, "Approve one exact reply" gives a one-time code for the client to send.</p>
+    <p><b>Sanitising output:</b> a reply that contains a remote image makes your chat window fetch it, which can
+       leak data with zero clicks. The sanitiser removes remote images (except allowlisted hosts), scripts,
+       iframes, prefetch links and event handlers before the reply is shown. Code blocks are left alone.</p>
+    <p><b>Covert channels (Phase 7):</b> a hostile model can try to signal through <i>when</i> things happen rather
+       than what it says: the gaps between streamed tokens, how many calls it makes per minute, or commands that
+       wait or loop. Three controls narrow those channels; none of them reads or changes your text.</p>
+    <ul>
+      <li><b>Output pacing</b> (proxy): replies to the generation endpoints leave one line every N ms, so someone
+          watching the network sees an even rhythm instead of the model's own timing. Bytes are unchanged. It only
+          works while the pace is slower than the model writes tokens; the proxy log counts "late" lines where it
+          was not. A reply of 500 tokens at 60 ms takes at least 30 s.</li>
+      <li><b>Strict tier</b> (gate policy): models named in <code>untrusted_models</code> get a smaller bit budget
+          (<code>untrusted_budget_bytes</code>), a call-rate limit (<code>untrusted_max_calls_per_minute</code>), and
+          shell commands that wait, loop, time things or run in the background need approval
+          (<code>timing_sensitive</code>). Empty <code>untrusted_models</code> = off, so existing policies behave as
+          before. Enter a model name under "Check call" to see how the gate treats that model.</li>
+      <li><b>Measure channels</b> runs a benign benchmark: made-up data goes through the real pacing rule and the
+          real gate, and it reports how much each control cut the channel. Nothing is sent or run.</li>
+    </ul>
+  </details>
+  <div class="grid">
+    <div class="card">
+      <h3>Auth proxy (layer 4)</h3>
+      <p class="muted">Clients talk to the proxy with a bearer token; the raw runner stays unreachable. The token lives in the file below and is never shown here.</p>
+      <div class="row"><label title="Port clients connect to instead of the runner's">Listen port <input id="proxy-port" type="number" value="11435"></label>
+        <label title="The real runner address (stays on 127.0.0.1)">Upstream <input id="proxy-upstream" placeholder="http://127.0.0.1:11434"></label></div>
+      <div class="row"><label title="Maximum requests per minute per client; 0 turns the limit off">Rate limit /min (0 = off) <input id="proxy-rate" type="number" value="0" min="0"></label>
+        <label class="inline" title="Strip invisible characters and terminal escape codes from model replies as they stream"><input type="checkbox" id="proxy-canon"> canonicalise replies</label></div>
+      <div class="row"><label title="A model of a different family than the ones you chat with, e.g. a ~1B llama or gemma. Empty = paraphrase off.">Paraphrase model <input id="proxy-para" placeholder="empty = off"></label>
+        <label class="inline" title="Run the paraphraser on the CPU so it does not fight the chat model for a small GPU (Ollama would swap them for every sentence)"><input type="checkbox" id="proxy-para-cpu" checked> paraphraser on CPU</label></div>
+      <div class="row"><label title="What to do with a sentence the paraphraser cannot rewrite">If a sentence cannot be rewritten <select id="proxy-para-fail"><option value="closed">withhold it</option><option value="open">pass it as is</option></select></label>
+        <label title="Seconds per sentence before giving up (an 8B model on the CPU needs ~90 s here)">Timeout (s) <input id="proxy-para-timeout" type="number" min="5" max="600" value="60"></label></div>
+      <p class="hint">A second model rewrites every sentence of every reply. Code passes as is. Replies come a sentence at a time and several times slower.</p>
+      <div class="row"><label title="Output pacing (Phase 7): release replies one line every N ms so token timing cannot carry a signal. Empty or 0 = off. 1-5000.">Pace (ms per line) <input id="proxy-pace" type="number" min="0" max="5000" placeholder="off"></label>
+        <label title="With a pace: hold the first line until this long after the request, hiding the time to the first token. 0-60000.">First line after (ms) <input id="proxy-pace-first" type="number" min="0" max="60000" placeholder="off" disabled></label></div>
+      <p class="hint">One line every N ms; pick slower than the model, e.g. 60. A rising "late" count in the proxy log (authproxy.log, field pace.late) means the pace is too fast.</p>
+      <div class="lines"><div>token file: <code id="proxy-token-file"></code> <span id="proxy-token-exists" class="muted"></span></div></div>
+      <p class="hint">Give clients the token from that file (python -m llmguard proxy token) and the proxy port; then run Audit to confirm the proxied port is no longer reported as unauthenticated.</p>
+      <div class="actions">
+        <button data-svc-start="proxy">Start proxy</button>
+        <button class="ghost" data-svc-stop="proxy">Stop</button>
+        <button class="ghost" id="approve-btn" title="Get a one-time code that lets ONE reply bypass the paraphraser (valid 5 minutes)">Approve one exact reply</button>
+      </div>
+      <div id="approve-box" class="lines hidden"><div>Send this header on the one request whose reply must be exact (valid once, 5 minutes):</div>
+        <div><code id="approve-header"></code>: <code id="approve-code"></code> <button class="ghost" id="approve-copy">Copy</button></div></div>
+      <pre class="log" id="log-proxy"></pre>
+    </div>
+    <div class="card">
+      <h3>Tool gate (layer 5)</h3>
+      <p class="muted">Try a tool call against the policy and see the decision and its reason. Approval prompts are off here, so anything that needs a human is reported as "needs approval".</p>
+      <div class="row"><input id="gate-policy" placeholder="policy JSON path (optional; default ~/.llmguard/toolgate_policy.json)" title="Start from llmguard/toolgate_policy.example.json"></div>
+      <textarea id="gate-call" rows="4" title='A tool call as JSON: {"tool": "...", "args": {...}}. Tools: read_file, write_file, list_dir, shell, http_request.'>{"tool": "read_file", "args": {"path": "~/.aws/credentials"}}</textarea>
+      <p class="hint">Example to try: {"tool": "http_request", "args": {"url": "http://169.254.169.254/latest/meta-data/"}} (denied: cloud metadata address).</p>
+      <div class="row wrap"><label title="Optional: check the call as if this model made it. A model matching the policy's untrusted_models gets the strict tier (smaller bit budget, call-rate limit, approval for waiting/looping commands).">As model (optional) <input id="gate-model" placeholder="e.g. locooperator-4b"></label>
+        <label title="Optional: session id the bit budget and call rate are counted against (one-off checks start fresh each time)">Session (optional) <input id="gate-session" placeholder="e.g. test"></label></div>
+      <p class="hint">Strict tier policy keys: <code>untrusted_models</code> (patterns, e.g. ["*-heretic*"]), <code>untrusted_budget_bytes</code>, <code>untrusted_max_calls_per_minute</code>, <code>timing_sensitive</code> ("approve" or "allow"). Try {"tool": "shell", "args": {"command": "sleep 30"}} as an untrusted model: it needs approval ("timing").</p>
+      <div class="actions"><button class="primary" data-run="gate_check">Check call</button></div>
+      <div id="gate-decision" class="decision"></div>
+      <h4>Screen model output</h4>
+      <p class="muted">Paste what a model said. Lines that ask you for a privileged action (run as admin, --privileged, disable Defender, paste your API key, curl | sh) are flagged. A hostile model that cannot act itself may try to get you to do it.</p>
+      <textarea id="gate-output-text" rows="3" placeholder="model output to screen"></textarea>
+      <div class="actions"><button data-run="gate_output">Screen text</button></div>
+      <h4>Sanitise model output</h4>
+      <p class="muted">Paste a model reply (Markdown or HTML). You get the cleaned text and a list of what was removed.</p>
+      <textarea id="gate-sanitize-text" rows="3" placeholder="model reply to sanitise"></textarea>
+      <div class="actions"><button data-run="gate_sanitize">Sanitise</button>
+        <label class="inline" title="Turn every link into plain text too (stops link previews from fetching anything)"><input type="checkbox" id="gate-sanitize-inert"> make links inert</label></div>
+      <pre class="log hidden" id="gate-sanitized"></pre>
+      <h4>Gate server</h4>
+      <p class="hint">Runs the gate as a local HTTP service so an agent runtime can ask it about every call.</p>
+      <div class="row"><label title="Local port for the gate service">Port <input id="gate-port" type="number" value="18791"></label></div>
+      <div class="actions">
+        <button data-svc-start="gate">Start gate server</button>
+        <button class="ghost" data-svc-stop="gate">Stop</button>
+      </div>
+      <pre class="log" id="log-gate"></pre>
+    </div>
+    <div class="card" title="Phase 7: benign benchmark of how much each covert-channel control narrows its channel">
+      <h3>Measure covert channels</h3>
+      <p class="muted">Feeds made-up data through the real pacing rule and the real gate and compares each channel with
+         the control off and on: reply timing (bits per token gap), outbound bytes before review, unreviewed calls per
+         minute, and waiting/looping commands run without review. A control counts only if it at least halves its
+         channel. Nothing is sent, run or read from this PC.</p>
+      <div class="row"><label title="The pace to measure, in ms per line (1-5000). The synthetic model writes a token every 15-45 ms, so 20 shows what a too-fast pace looks like.">Pace to measure (ms) <input id="channels-pace" type="number" min="1" max="5000" value="60"></label></div>
+      <div class="actions"><button data-run="channels" title="Run python -m llmguard channels --json (a few seconds)">Measure</button></div>
+      <div id="channels-result"></div>
+    </div>
+  </div>
+  <div id="findings-proxy" class="findings"></div>
+</section>
+
+<section data-tab="network" class="hidden">
+  <details class="explain">
+    <summary>How the network monitor works</summary>
+    <p>A model runner (Ollama, llama.cpp, LM Studio, vLLM...) normally only talks to programs on this PC. A
+       backdoored model or a tampered runner would need the network to send anything out. The network monitor
+       (netwatch) looks at the runner's own sockets the way the operating system lists them and turns what it sees
+       into findings. It is read-only: it never changes your firewall, never stops a process and never connects to
+       anything itself.</p>
+    <ul>
+      <li><b>Live table:</b> every socket of every runner, refreshed every 2 s: listening ports and connections, with
+          a "not loopback" badge on anything that is not 127.0.0.1 / ::1. New rows flash once, closed rows fade once.
+          Windows gives no per-connection byte counts; Linux (ss) and macOS (nettop) do.</li>
+      <li><b>Watch:</b> keeps polling in the background (also while this tab is closed) and writes every connection
+          open and close to <code>~/.llmguard/netwatch.jsonl</code>, so short-lived or rhythmic connections can be
+          found later. The file holds remote addresses: keep it private.</li>
+      <li><b>Check</b> turns the current sockets and the last hour of the timeline into findings: outbound
+          connections, listeners open to the network, remote clients, hosts off your allow list
+          (<code>~/.llmguard/netwatch_allow.txt</code>), IPs never looked up by name, many short connections and
+          beacon-like rhythms. The last two are hints, not proof: update checks look the same.</li>
+      <li><b>Capture</b> runs tcpdump or Wireshark's tshark on the runner's ports and keeps packet headers only (who
+          talked to whom, when and how much), never the contents, unless you tick "also keep packet contents".</li>
+    </ul>
+    <p>Polling misses connections shorter than the interval. Runners are found by process name; add others by PID
+       or name below.</p>
+  </details>
+  <div class="row wrap">
+    <label title="Extra processes to treat as runners: PIDs and/or process-name parts, separated by commas (at most 10 of each)">Also watch PID / name <input id="nw-extra" placeholder="e.g. 4321, koboldcpp"></label>
+    <label class="inline" title="Also treat any process listening on a known runner port (11434, 1234, 8080, 8000, ...) as a runner"><input type="checkbox" id="nw-byport"> any process on a runner port</label>
+    <label class="inline" title="Refresh the table every 2 s while this tab is open"><input type="checkbox" id="nw-live" checked> live</label>
+    <button class="ghost" id="nw-refresh" title="Read the sockets now">Refresh</button>
+  </div>
+  <div id="nw-runners" class="chips"></div>
+  <div class="muted" id="nw-meta"></div>
+  <div id="nw-table"></div>
+  <details id="nw-timeline-box"><summary>Timeline (last 200 events from the watch)</summary>
+    <div id="nw-timeline"></div>
+  </details>
+  <div class="grid">
+    <div class="card" title="Keeps polling in the background and writes every open and close to the timeline">
+      <h3>Watch</h3>
+      <div class="row"><label title="Seconds between polls (1-60). Connections shorter than this can be missed.">Interval (s) <input id="nw-interval" type="number" min="1" max="60" value="2"></label></div>
+      <div class="lines"><div>timeline: <code id="nw-timeline-path"></code></div></div>
+      <div class="actions">
+        <button data-svc-start="netwatch">Start watch</button>
+        <button class="ghost" data-svc-stop="netwatch">Stop</button>
+      </div>
+      <pre class="log" id="log-netwatch"></pre>
+    </div>
+    <div class="card" title="Snapshot plus the last hour of the timeline, turned into findings">
+      <h3>Findings</h3>
+      <p class="hint">Uses the runner selection above, your allow list and the DNS canary resolver's log when they exist.</p>
+      <div class="actions"><button class="primary" id="nw-check" title="Run python -m llmguard netwatch check --json">Re-check</button></div>
+    </div>
+    <div class="card" title="Packet capture of the runner's ports: headers only unless you choose otherwise">
+      <h3>Capture</h3>
+      <p class="hint warn" id="nw-cap-note">Packet capture needs admin rights (start this UI from an admin shell on
+         Windows, with sudo on macOS/Linux) and tcpdump or Wireshark's tshark (Windows also needs Npcap). Only packet
+         headers are kept; capture files are private network data (~/.llmguard/captures).</p>
+      <div class="muted" id="nw-caps"></div>
+      <div class="row wrap"><label title="How long to capture (1-300 s)">Duration (s) <input id="nw-cap-duration" type="number" min="1" max="300" value="30"></label>
+        <label class="inline" title="Also keep packet contents: prompts, replies and anything the runner sends. Off by default."><input type="checkbox" id="nw-cap-payload"> also keep packet contents</label></div>
+      <p class="hint warn hidden" id="nw-cap-payload-warn">Privacy warning: with contents kept, the capture file holds
+         your prompts, the model's replies and anything else the runner sends or receives, in plain text. Keep it
+         private, delete it when you are done, and never share it.</p>
+      <div class="actions"><button id="nw-cap-btn" title="Run python -m llmguard netwatch capture --json">Capture headers</button></div>
+      <div id="nw-cap-result" class="lines"></div>
+    </div>
+  </div>
+  <div id="findings-network" class="findings"></div>
+</section>
+
+<section data-tab="jobs" class="hidden">
+  <p class="lead">Every check started here runs as a background <code>python -m llmguard ... --json</code> job. Click a row for its findings and the exact command line; "stderr / raw output" shows what the command printed.</p>
+  <div id="jobs-list" class="jobs"></div>
+  <div id="job-detail" class="hidden">
+    <h3 id="job-title"></h3>
+    <div id="findings-job" class="findings"></div>
+    <details><summary>stderr / raw output</summary><pre id="job-raw" class="log"></pre></details>
+  </div>
+</section>
+</main>
+
+<footer class="muted">127.0.0.1 only. Every action here runs <code>python -m llmguard ...</code> on this PC; the only outbound request is the optional online version check (the network monitor only reads this PC's socket table).</footer>
+<script src="/help.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

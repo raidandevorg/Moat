@@ -1,0 +1,5 @@
+  812 /Applications/Ollama.app/Contents/Resources/ollama serve
+  901 /Applications/LM Studio.app/Contents/MacOS/LM Studio
+  950 /opt/homebrew/bin/llama-server -m /models/x.gguf --host fe80::1
+  960 /usr/bin/python3 -m vllm.entrypoints.openai.api_server --api-key sk-NOTREAL
+  970 /usr/bin/python3 manage.py runserver

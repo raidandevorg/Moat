@@ -1,0 +1,56 @@
+# Category: packaging config.
+# Purpose: builds the `moatguard` distribution and the `moat` and `llmguard` commands.
+# Where it fits: read by pip / build; the package itself is llmguard/, the CLI is llmguard/__main__.py:main.
+# Gotchas: three names on purpose. Project = Moat, package = llmguard (other programs call it by that name),
+#   distribution = moatguard (`moat` is taken on PyPI). Not published.
+# Rules: the runtime is standard library only; jinja2 and numpy stay optional extras. Keep the version
+#   in step with llmguard/__init__.py __version__ and CHANGELOG.md. Package data must list every
+#   non-.py file the code opens (probes.json, templates, ui, the example policy).
+# Tests: CI (.github/workflows/tests.yml) installs the package and runs `moat --help` and the suite.
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moatguard"
+version = "0.1.0"
+description = "Defence in depth for local LLM runners (Ollama, llama.cpp, LM Studio), assuming the model may be hostile."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+keywords = ["llm", "security", "ollama", "llama.cpp", "gguf", "canary", "sandbox", "agents"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+dependencies = []
+
+[project.optional-dependencies]
+jinja = ["jinja2>=3.1"]
+numpy = ["numpy>=1.24"]
+all = ["jinja2>=3.1", "numpy>=1.24"]
+
+[project.scripts]
+moat = "llmguard.__main__:main"
+llmguard = "llmguard.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/raidandevorg/Moat"
+Issues = "https://github.com/raidandevorg/Moat/issues"
+
+[tool.setuptools]
+packages = ["llmguard", "llmguard.templates"]
+
+[tool.setuptools.package-data]
+llmguard = ["probes.json", "toolgate_policy.example.json", "ui/*.html", "ui/*.js", "ui/*.css"]
+"llmguard.templates" = ["*.jinja", "*.gotmpl", "README.md"]

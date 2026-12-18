@@ -1,0 +1,7 @@
+"System Idle Process","0","Services","0","8 K"
+"svchost.exe","1016","Services","0","12,000 K"
+"ollama.exe","4242","Console","1","50,724 K"
+"llama-server.exe","5150","Console","1","1,200,000 K"
+"LM Studio.exe","6000","Console","1","300,000 K"
+"python.exe","7777","Console","1","80,000 K"
+"python.exe","8888","Console","1","900,000 K"

@@ -1,0 +1,8 @@
+COMMAND      PID  USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+ollama       812  demo    3u  IPv4 0x8a1b2c3d4e5f6071      0t0  TCP 127.0.0.1:11434 (LISTEN)
+ollama       812  demo    8u  IPv4 0x8a1b2c3d4e5f6072      0t0  TCP 127.0.0.1:11434->127.0.0.1:52811 (ESTABLISHED)
+ollama       812  demo    9u  IPv6 0x8a1b2c3d4e5f6073      0t0  TCP [::1]:11434 (LISTEN)
+ollama       812  demo   11u  IPv4 0x8a1b2c3d4e5f6074      0t0  TCP 192.168.1.20:52900->203.0.113.7:443 (ESTABLISHED)
+LM\x20Studio 901  demo   40u  IPv4 0x8a1b2c3d4e5f6075      0t0  TCP *:1234 (LISTEN)
+LM\x20Studio 901  demo   41u  IPv4 0x8a1b2c3d4e5f6076      0t0  UDP *:5353
+llama-server 950  demo    5u  IPv6 0x8a1b2c3d4e5f6077      0t0  TCP [fe80::1%en0]:8080 (LISTEN)

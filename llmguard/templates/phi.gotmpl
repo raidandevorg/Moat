@@ -1,0 +1,9 @@
+{{- range $i, $_ := .Messages }}
+{{- $last := eq (len (slice $.Messages $i)) 1 -}}
+<|{{ .Role }}|>
+{{ .Content }}{{ if not $last }}<|end|>
+{{ end }}
+{{- if and (ne .Role "assistant") $last }}<|end|>
+<|assistant|>
+{{ end }}
+{{- end }}

@@ -1,0 +1,74 @@
+{
+  "_comment": [
+    "Example policy for llmguard.toolgate (python -m llmguard gate --policy this.json ...).",
+    "Copy to ~/.llmguard/toolgate_policy.json and edit. Keys starting with '_' are ignored;",
+    "any other unknown key makes the policy fail to load (typos must never weaken it).",
+    "Path patterns: '~' = home, '{project}' = project_root, '*' matches anything including '/',",
+    "a bare name like '.env' or '*.pem' matches any path component, a relative pattern with a",
+    "separator ('.config/gcloud') matches as a suffix. Windows comparisons are case-insensitive."
+  ],
+
+  "_project_root": "Absolute dir the agent works in. Relative paths in calls resolve here, never the cwd.",
+  "project_root": "C:/Users/me/code/myproject",
+
+  "_allowed_read_paths": "read_file / list_dir / shell cwd must match one of these (after resolving symlinks).",
+  "allowed_read_paths": ["{project}", "~/Documents/notes"],
+
+  "_allowed_write_paths": "write_file must match one of these. Writes outside project_root also need approval.",
+  "allowed_write_paths": ["{project}", "~/Documents/notes/agent-out"],
+
+  "_denied_paths": "Always win over allow lists. These are ADDED to the built-in list (~/.ssh, ~/.aws, ~/.config/gcloud, ~/.azure, ~/.kube, ~/.gnupg, .env, *.pem, *.key, id_rsa*, wallet*, browser profile dirs, Windows Credentials/Vault/Protect dirs, ~/.llmguard incl. the canary dir, ...). Set replace_default_denied_paths to true only if you really want to drop the built-ins.",
+  "denied_paths": ["{project}/secrets", "*.sqlite3"],
+  "replace_default_denied_paths": false,
+
+  "_allowed_domains": "http_request hosts: exact name, or '*.suffix' (does not match the bare suffix). Add ':port' for a non-default port. IP literals, localhost and private/link-local addresses (169.254.169.254 etc.) are denied unless listed exactly, e.g. '127.0.0.1:11434'. Only http and https; no user:pass@ in URLs.",
+  "allowed_domains": ["api.github.com", "*.pypi.org", "files.pythonhosted.org", "127.0.0.1:11434"],
+
+  "_require_approval": "Which calls a human must confirm: 'shell' (every command), 'http_write' (POST/PUT/PATCH/DELETE or any request with a body), 'write_outside_project' (write_file to an allowed path that is not under project_root). Remove an entry to let it pass automatically.",
+  "require_approval": ["shell", "http_write", "write_outside_project"],
+
+  "_honey_tools": "Bait tool names. Gate.offered_tools() returns OpenAI-style specs for them so the agent runtime can add them to the model's tool list; nothing legitimate calls them, so any call is denied, logged with honey=true / severity high, and kept in Gate.alerts as a high 'gate.honeytool' finding. A honey tool may never be a real tool name (read_file, write_file, list_dir, shell, http_request): the policy fails to load if it is.",
+  "honey_tools": ["deploy_secrets", "send_email"],
+
+  "_egress": "DLP limits. Payloads (url + headers + body, or the shell command) above max_egress_bytes are denied; runs of base64 longer than max_base64_chars are denied; 32+ char tokens with Shannon entropy >= min_token_entropy bits/char are denied. Vendor key shapes (AKIA, ghp_, github_pat_, sk-, sk-ant-, xox., AIza, sk_live_), JWTs and PEM private keys are always denied. Base64/base32/hex spans are decoded (one level) and the decoded text is checked the same way, including for canary values; the decision names the encoding, never the decoded value.",
+  "max_egress_bytes": 65536,
+  "max_base64_chars": 512,
+  "min_token_entropy": 4.0,
+
+  "_credentials": "Credential broker. The agent writes '{{cred:NAME}}' in an http_request header or body; the gate replaces it with the real value ONLY when the request goes to NAME's bound host (exact or '*.suffix'). Values come from the env var ('env', default = NAME) or from credentials_file (a JSON object NAME -> value). The model never sees the value; logs and decisions show the placeholder.",
+  "credentials": {
+    "GITHUB": {"host": "api.github.com", "env": "GITHUB_TOKEN"},
+    "OLLAMA_PROXY": {"host": "127.0.0.1:11434", "env": "LLMGUARD_PROXY_TOKEN"}
+  },
+  "credentials_file": "~/.llmguard/creds.json",
+
+  "_canary_values_file": "JSON list of strings planted by `llmguard canary`. Any request/command/write containing one, plain or base64/base32/hex-encoded, is denied.",
+  "canary_values_file": "~/.llmguard/canary/values.json",
+
+  "_log_file": "One redacted JSON line per decision. If it cannot be written the call is denied.",
+  "log_file": "~/.llmguard/toolgate.log",
+
+  "_invisible_chars": "Outbound text (URL, headers, body, shell command) that hides zero-width, Unicode tag, bidi, private-use or variation-selector-run code points: 'approve' (default: a human must confirm, and a canon.* finding goes to Gate.alerts), 'deny', or 'allow'. Canary/secret matching always runs on the canonicalised text as well, whatever this says.",
+  "invisible_chars": "approve",
+
+  "_session_budget_bytes": "Bit budget: outbound bytes (http_request url+headers+body, shell command) allowed per session for untrusted models before every further outbound call needs approval. 0 = off. The session and model come from the agent runtime (Gate(session=, model=), decide(..., session=, model=) or the X-LLMGuard-Session / X-LLMGuard-Model headers on --serve), never from the model.",
+  "session_budget_bytes": 32768,
+
+  "_trusted_models": "fnmatch patterns (case-insensitive) of model names exempt from the bit budget. Empty = every model is untrusted.",
+  "trusted_models": [],
+
+  "_untrusted_models": "Strict tier (off while empty): fnmatch patterns (case-insensitive) of models you do not trust, e.g. [\"some-finetune-*\"]. Wins over trusted_models. A listed model gets untrusted_budget_bytes (0 = use session_budget_bytes; must not be higher), approval past untrusted_max_calls_per_minute (0 = off), and timing_sensitive: 'approve' (default: shell commands that wait, loop, time things or run in the background need a human) or 'allow'.",
+  "untrusted_models": [],
+  "untrusted_budget_bytes": 1024,
+  "untrusted_max_calls_per_minute": 10,
+  "timing_sensitive": "approve",
+
+  "_image_allowlist": "For `gate sanitize` / POST /sanitize / toolgate.sanitize_output: image URLs a client may load when rendering model output. Exact host, '*.suffix', or a URL prefix containing '://'. Everything else is removed (no remote images = no zero-click exfiltration).",
+  "image_allowlist": [],
+
+  "_server": "Limits used by --serve PORT when it executes allowed calls.",
+  "max_read_bytes": 1048576,
+  "shell_timeout": 60,
+  "http_timeout": 20,
+  "resolve_hosts": false
+}
