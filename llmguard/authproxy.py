@@ -22,7 +22,7 @@ observer.
 
 Where it fits: `python -m llmguard proxy ...` (via __main__.py DELEGATED) or
 `python -m llmguard.authproxy ...`. Standard library only (http.server, http.client, hmac);
-from llmguard it imports only canon (StreamCanonicaliser). The paraphraser is any Ollama
+from llmguard it imports only canon (StreamCanonicaliser) and httputil. The paraphraser is any Ollama
 /api/chat endpoint (default: the same upstream).
 deploy/README.md explains how it pairs with the hardened container / native runner.
 config_audit.py is the auditor that should stop reporting "works without any credentials"
@@ -160,8 +160,10 @@ from urllib.parse import urlsplit
 
 try:
     from . import canon as _canon
+    from . import httputil as _httputil
 except ImportError:  # run as a plain script (python llmguard/authproxy.py)
     from llmguard import canon as _canon
+    from llmguard import httputil as _httputil
 
 LLMGUARD_DIR = os.path.join(os.path.expanduser("~"), ".llmguard")
 DEFAULT_TOKEN_FILE = os.path.join(LLMGUARD_DIR, "authproxy.token")
@@ -1005,6 +1007,7 @@ class ProxyServer(ThreadingHTTPServer):
 
 
 class ProxyHandler(BaseHTTPRequestHandler):
+    _unread = False             # True while a request body may still be waiting; see _send
     protocol_version = "HTTP/1.1"
     server_version = "llmguard-authproxy"
     sys_version = ""
@@ -1045,6 +1048,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
             except OSError:
                 pass
+        if close and self._unread:
+            _httputil.drain(self)           # otherwise the early close can reset the reply away
         return len(data)
 
     def _record(self, status: int, nbytes: int, started: float, model: str | None = None, reason: str | None = None,
@@ -1095,6 +1100,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         started = time.monotonic()
         cfg = self.server.cfg
         path = self.path
+        self._unread = True                 # until the body has been read in full
 
         if not check_host(self.headers.get("Host"), cfg):
             n = self._send(403, {"error": "Host header not allowed"}, close=True)
@@ -1145,6 +1151,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if body is None:
             n = self._send(413, {"error": f"body exceeds {cfg.max_body} bytes"}, close=True)
             return self._record(413, n, started, reason="size")
+        self._unread = False
 
         model = model_name(body, self.headers.get("Content-Type", ""))
         self._canon_counts = None

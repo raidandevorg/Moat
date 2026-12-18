@@ -272,11 +272,11 @@ tab is read-only; the files it reads and writes are fixed under `~/.llmguard`, n
 python -m unittest discover -s tests
 ```
 
-623 tests, all offline (temp dirs and loopback servers only): `test_llmguard.py` (scanner,
-GGUF reader, audit parsers, fake exposed runner, CLI exit codes, 20), `test_toolgate.py` (67), `test_harness.py` (29), `test_projectscan.py` (44), `test_bench.py` (18),
+629 tests, all offline (temp dirs and loopback servers only): `test_llmguard.py` (scanner,
+GGUF reader, audit parsers, fake exposed runner, CLI exit codes, 20), `test_toolgate.py` (69), `test_harness.py` (29), `test_projectscan.py` (46), `test_bench.py` (18),
 `test_netwatch.py` (52), `test_canary.py` (37), `test_sidechannel.py` (36), `test_watcher.py` (36),
 `test_keep.py` (34), `test_paraphrase.py` (34), `test_deep.py` (30), `test_canon.py` (29),
-`test_probe.py` (29), `test_ui.py` (29), `test_provenance.py` (27), `test_authproxy.py` (21),
+`test_probe.py` (29), `test_ui.py` (29), `test_provenance.py` (27), `test_authproxy.py` (21), `test_httputil.py` (6),
 `test_lora.py` (16), `test_dnsguard.py` (16), `test_alert.py` (8), `test_encoded.py` (6). Four tests skip on this machine by design
 (jinja2 absent, numpy absent, atime available, no symlink privilege).
 

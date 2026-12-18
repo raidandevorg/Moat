@@ -10,7 +10,7 @@ token and signature, appends the alert as a JSON line to a log, and can hand it 
 command (a toast, a pager script) on stdin.
 
 Where it fits: canary.watch (file decoys + honeypot), dnsguard (DNS canary queries) and
-toolgate (honey tools) create Findings; this module ships them. Imports findings only.
+toolgate (honey tools) create Findings; this module ships them. Imports findings and httputil only.
 Run as `python -m llmguard alert ...` (dispatched by __main__.DELEGATED).
 
 Main entry points:
@@ -59,6 +59,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
+from . import httputil
 from .findings import SEVERITIES, Finding
 
 HOME = os.path.join(os.path.expanduser("~"), ".llmguard")
@@ -234,10 +235,12 @@ class Receiver:
 
             def do_POST(self):
                 if self.path != "/alert":
-                    return self._reply(404, b'{"ok":false,"error":"not found"}')
+                    self._reply(404, b'{"ok":false,"error":"not found"}')
+                    return httputil.drain(self)
                 length = int(self.headers.get("Content-Length") or 0)
                 if length <= 0 or length > MAX_BODY:
-                    return self._reply(413, b'{"ok":false,"error":"body size"}')
+                    self._reply(413, b'{"ok":false,"error":"body size"}')
+                    return httputil.drain(self)
                 body = self.rfile.read(length)
                 auth = self.headers.get("Authorization", "")
                 good_tok = auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), rx.token)

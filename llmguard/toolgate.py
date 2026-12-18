@@ -26,7 +26,7 @@ also run as a tiny loopback HTTP server that both decides and executes the allow
 
 Where it fits: `python -m llmguard gate ...` hands argv to main() here; __main__.py imports
 it lazily. Standard library only; from llmguard it imports only findings.Finding,
-encoded (decode_spans), canon (canonicalise, findings), sanitize (sanitize_markdown) and
+encoded (decode_spans), canon (canonicalise, findings), sanitize (sanitize_markdown), httputil (drain) and
 watcher (the optional caged watcher, Phase 6). The canary values it checks come from canary.py's
 ~/.llmguard/canary/values.json when that file exists. Agent runtimes (and ui.py) call
 Gate.offered_tools() to extend the model's tool list and read Gate.alerts afterwards.
@@ -212,12 +212,14 @@ from urllib.parse import unquote, urlsplit
 try:
     from . import canon as _canon
     from . import encoded as _encoded
+    from . import httputil as _httputil
     from . import sanitize as _sanitize
     from . import watcher as _watcher
     from .findings import Finding
 except ImportError:  # run as a plain script (python llmguard/toolgate.py)
     from llmguard import canon as _canon
     from llmguard import encoded as _encoded
+    from llmguard import httputil as _httputil
     from llmguard import sanitize as _sanitize
     from llmguard import watcher as _watcher
     from llmguard.findings import Finding
@@ -1462,6 +1464,7 @@ def make_server(gate: Gate, port: int, token: str, bind: str = "127.0.0.1") -> H
     class Handler(BaseHTTPRequestHandler):
         server_version = "llmguard-gate"
         sys_version = ""
+        timeout = 10            # seconds a silent sender may hold this one-at-a-time server
 
         def log_message(self, fmt, *a):  # the audit log is the record; keep stderr quiet
             pass
@@ -1478,17 +1481,14 @@ def make_server(gate: Gate, port: int, token: str, bind: str = "127.0.0.1") -> H
 
         def _gatekeep(self) -> bool:
             if not self._check():
-                # Drain a small unread body so closing the socket does not RST the reply away
-                # (Windows resets connections closed with unread data; the client sees no 401).
-                try:
-                    n = int(self.headers.get("Content-Length") or "0")
-                    if 0 < n <= max_body:
-                        self.rfile.read(n)
-                except (ValueError, OSError):
-                    pass
-                self._send(*self._refusal)
+                self._refuse(*self._refusal)
                 return False
             return True
+
+        def _refuse(self, code: int, obj: dict) -> None:
+            """Reply before the body was read, then discard the body so the reply is not lost to a reset."""
+            self._send(code, obj)
+            _httputil.drain(self)
 
         def _check(self) -> bool:
             host = (self.headers.get("Host") or "").strip().lower()
@@ -1515,7 +1515,7 @@ def make_server(gate: Gate, port: int, token: str, bind: str = "127.0.0.1") -> H
             if not self._gatekeep():
                 return
             if self.path not in ("/call", "/output", "/sanitize"):
-                self._send(404, {"error": "POST /call, /output or /sanitize only"})
+                self._refuse(404, {"error": "POST /call, /output or /sanitize only"})
                 return
             try:
                 n = int(self.headers.get("Content-Length") or "0")
@@ -1523,7 +1523,7 @@ def make_server(gate: Gate, port: int, token: str, bind: str = "127.0.0.1") -> H
                 self._send(400, {"error": "bad Content-Length"})
                 return
             if n <= 0 or n > max_body:
-                self._send(413, {"error": "body missing or too large"})
+                self._refuse(413, {"error": "body missing or too large"})
                 return
             try:
                 call = json.loads(self.rfile.read(n).decode("utf-8"))

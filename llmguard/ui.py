@@ -157,6 +157,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__
+from . import httputil
 
 LLMGUARD_DIR = os.path.join(os.path.expanduser("~"), ".llmguard")
 DEFAULT_PORT = 18790
@@ -1330,6 +1331,7 @@ def make_server(cfg: Config) -> ThreadingHTTPServer:
         server_version = "llmguard-ui"
         sys_version = ""
         protocol_version = "HTTP/1.1"
+        _unread = True                          # until _body has read the request
 
         def log_message(self, fmt, *args):      # quiet; the page is local
             pass
@@ -1354,6 +1356,8 @@ def make_server(cfg: Config) -> ThreadingHTTPServer:
         def _fail(self, code: int, text: str) -> None:
             self.close_connection = True          # an unread body must not be parsed as the next request
             self._json(code, {"ok": False, "error": text})
+            if self._unread:
+                httputil.drain(self)              # otherwise the early close can reset the reply away
 
         # -- guards
         def _own_origin(self) -> str:
@@ -1380,6 +1384,7 @@ def make_server(cfg: Config) -> ThreadingHTTPServer:
             return None
 
         def _body(self) -> dict:
+            self._unread = True
             n = int(self.headers.get("Content-Length") or 0)
             if n > MAX_BODY:
                 raise BadRequest("request body too large")
@@ -1388,7 +1393,9 @@ def make_server(cfg: Config) -> ThreadingHTTPServer:
             if not self.headers.get("Content-Type", "").lower().startswith("application/json"):
                 raise BadRequest("send application/json")
             try:
-                data = json.loads(self.rfile.read(n).decode("utf-8"))
+                raw = self.rfile.read(n)
+                self._unread = False
+                data = json.loads(raw.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
                 raise BadRequest("body is not JSON")
             if not isinstance(data, dict):
@@ -1411,6 +1418,7 @@ def make_server(cfg: Config) -> ThreadingHTTPServer:
             self._fail(404, "not found")
 
         def do_POST(self):
+            self._unread = True
             if not self._host_ok():
                 return self._fail(403, "this page only answers to 127.0.0.1")
             path = urlparse(self.path).path

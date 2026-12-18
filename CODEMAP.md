@@ -15,6 +15,7 @@ commit. Data files have no header; their notes are here.
 | `projectscan.py` | scanner, layer 5 (coding tool) | `moat project [FOLDER]`: read-only list of what a coding tool, editor or git can run by itself (hooks, tasks, MCP servers, plugins, skills, git config), with danger, approval-weakening, redirect and hidden-text findings (`project.*`); `--approve` records digests in `~/.llmguard/projects.json` (`$LLMGUARD_PROJECTS_FILE`) so later scans report new / changed; `--home`. Executes nothing, never opens credential files. | test_projectscan, test_ui |
 | `bench.py` | measurement | `moat bench`: runs the cases below through the real controls; scorecard of caught / missed / false alarm / not judged per attack family, tied to a hash of the code; also scores outside sample folders (`--bad`, `--clean`, `--as`) and live models with a known answer. | test_bench |
 | `benchcases.py` | test data | The harmless known-bad and known-clean samples for 19 attack families, and the list of gaps. Samples are never loaded or run. | test_bench |
+| `httputil.py` | shared helper | `drain`: after a refusal, the local servers read what is left of the request (bounded in size and time) so the reply is not lost. | test_httputil |
 | `findings.py` | shared data model | `Finding(severity, check, target, message, detail)`, terminal-safe report, JSON. | test_llmguard |
 | `gguf.py` | file-format parser | Bounded GGUF metadata reader, end-of-tensor-data check (`tail`, `data_end`) and a tiny writer for tests. | test_llmguard |
 | `encoded.py` | pure helper | Finds and decodes base64/base32/hex spans so canaries match when encoded. | test_encoded |
@@ -57,6 +58,7 @@ commit. Data files have no header; their notes are here.
 | `tests/test_bench.py` | Test bench: holds the scorecard to its known misses, checks the scoring, and covers the controls tightened because of it. |
 | `tests/test_projectscan.py` | Project scanner: each settings format, git config, skills, hostile and ordinary commands, pattern speed, approval, no execution, no secrets printed. |
 | `tests/test_deep.py` | Phase 5: logit, baseline, KL, API paths, inversion stub, NEST, against a loopback fake runner. |
+| `tests/test_httputil.py` | The gate, proxy, UI and alert servers deliver a refusal while the body is still arriving; a stalled sender cannot hold the gate. |
 | `tests/test_watcher.py` | Phase 6: watcher cage and parsing, toolgate hook (verdict unchanged), blocklist export masking, StoreWatch, `/api/v1/status` (exact chip set, incl. netwatch and sidechannel). |
 | `tests/test_lora.py` | LoRA spectral score: safetensors reader limits, scoring, calibration, scan hook. |
 | `tests/test_sidechannel.py` | Phase 7: mitigation classifiers with fake readers, pacing (pure + through the proxy), gate strict tier, channelmeter. |
