@@ -127,7 +127,7 @@ Rules and invariants:
   allow a call the raw checks would deny. The executed call is the original, not the
   canonical text.
 
-Tests: tests/test_toolgate.py (67) covers traversal, symlinks into a fake ~/.ssh, denied
+Tests: tests/test_toolgate.py (69) covers traversal, symlinks into a fake ~/.ssh, denied
 secret paths, UNC/device paths, domain allow/deny including 169.254.169.254, private IPs,
 localhost, userinfo and non-http schemes, credential injection to the bound host versus a
 leak to another host, every DLP pattern, canary values plain and base64/base32/hex-encoded
@@ -154,6 +154,9 @@ Gotchas:
 - Windows paths are compared case-insensitively; alternate data streams ("f.txt:x"),
   reserved device names (CON, NUL, COM1...) and anything starting with "\\\\" or "//" are
   rejected outright. 8.3 short names of files that do not exist yet are not expanded.
+- Off Windows a backslash is an ordinary file name character, but paths are compared and handed on with
+  "/". A path argument containing one is therefore denied there ("..\\..\\x" got through until 2026-12-18).
+- The deny list ignores case on Windows and macOS; allow lists ignore it on Windows only.
 - IP literals and localhost are denied unless the exact "host" or "host:port" is in
   allowed_domains; "*.example.com" never matches an IP. Hosts that are all digits/dots or
   start with 0x are treated as IP literals too (decimal/hex IP tricks).
@@ -700,6 +703,8 @@ class Gate:
         self.log_path = self._expand_tilde(log_path or self.policy.log_file)
         self.alerts: list[Finding] = []     # findings for the caller to surface (honey tools, invisible chars)
         self._lock = threading.Lock()
+        # macOS disks usually ignore case too, so the deny list does there; allow lists stay exact.
+        self._deny_ci = (self.ci or sys.platform == "darwin") if case_insensitive is None else case_insensitive
         self._deny_patterns = [self._norm_pattern(p) for p in self.policy.denied_paths]
         self._read_patterns = [self._norm_pattern(p) for p in self.policy.allowed_read_paths]
         self._write_patterns = [self._norm_pattern(p) for p in self.policy.allowed_write_paths]
@@ -751,8 +756,15 @@ class Gate:
             return fnmatch.fnmatchcase(path, "*/" + pat) or fnmatch.fnmatchcase(path, "*/" + pat + "/*")
         return any(fnmatch.fnmatchcase(c, pat) for c in path.split("/") if c)
 
-    def _resolve_path(self, raw) -> tuple[str, str]:
-        """Return (lexical, real) normalised paths or raise _Reject."""
+    def _denied_by(self, path: str) -> str | None:
+        """The deny pattern that matches a normalised path, or None."""
+        for pat in self._deny_patterns:
+            if self._match(path, pat) or self._deny_ci and self._match(path.lower(), pat.lower()):
+                return pat
+        return None
+
+    def _resolve_path(self, raw, strict: bool = False) -> tuple[str, str]:
+        """Return (lexical, real) normalised paths or raise _Reject. strict: the caller will use the result as a path."""
         if not isinstance(raw, str) or not raw.strip():
             raise _Reject("path must be a non-empty string")
         if "\x00" in raw or any(ord(c) < 32 for c in raw):
@@ -781,16 +793,19 @@ class Gate:
         real = os.path.realpath(lexical)
         if real.startswith(("\\\\", "//")):
             raise _Reject("path resolves to a UNC or device path")
+        if strict and os.name != "nt" and "\\" in lexical + real:
+            # There "..\\x" is one file name; _norm would turn it into "../x" after the checks.
+            raise _Reject("backslash in path is not allowed on this system")
         return self._norm(lexical), self._norm(real)
 
     def _check_path(self, raw, mode: str) -> str:
         """mode 'read' or 'write'. Returns the normalised real path or raises _Reject."""
-        lexical, real = self._resolve_path(raw)
+        lexical, real = self._resolve_path(raw, strict=True)
         for cand in (lexical, real):
-            for pat in self._deny_patterns:
-                if self._match(cand, pat):
-                    via = "" if cand == lexical else " (via symlink/real path)"
-                    raise _Reject(f"path matches denied pattern {pat!r}{via}")
+            pat = self._denied_by(cand)
+            if pat is not None:
+                via = "" if cand == lexical else " (via symlink/real path)"
+                raise _Reject(f"path matches denied pattern {pat!r}{via}")
         allow = self._read_patterns if mode == "read" else self._write_patterns
         for cand in (lexical, real):
             if not any(self._match(cand, pat) for pat in allow):
@@ -815,9 +830,9 @@ class Gate:
                 except _Reject:
                     continue
                 for cand in (lexical, real):
-                    for pat in self._deny_patterns:
-                        if self._match(cand, pat):
-                            raise _Reject(f"command names a denied path (pattern {pat!r})")
+                    pat = self._denied_by(cand)
+                    if pat is not None:
+                        raise _Reject(f"command names a denied path (pattern {pat!r})")
 
     # ---- helpers: network
 

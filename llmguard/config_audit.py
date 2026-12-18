@@ -675,7 +675,7 @@ def parse_wsl_list(text: str) -> list[dict]:
 def wsl_runner_findings(task_runner=None, wsl_runner=None) -> list[Finding]:
     """On Windows: report whether the runner runs on the host or inside the dedicated WSL2 VM,
     and whether that VM exists. Non-Windows: info (the WSL tier is Windows-only)."""
-    if os.name != "nt":
+    if os.name != "nt" and not (task_runner and wsl_runner):   # given both, only their output is judged
         return [Finding("info", "host.wsl", os.name or "posix",
                         "WSL2 runner tier is Windows-only; see deploy/wsl/ and the Kata/Cloud Hypervisor "
                         "notes for Linux isolation")]

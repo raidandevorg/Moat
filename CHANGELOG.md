@@ -25,6 +25,9 @@ First public release.
   process lists in containers; base64, reversed and shifted secrets in DNS names; secrets with separators between the
   letters; deeper script following; fewer false alarms on web paths, Persian, Hindi and emoji.
 - The tool gate always asks before an agent writes a file that runs by itself (`.git`, `.claude`, `.vscode` tasks, CI).
+- Fixed on Linux and macOS: the tool gate let a path such as `..\..\other\x.txt` through and handed it on as
+  `../../other/x.txt`, outside the project. The deny list now also ignores case on macOS (`.ENV` is `.env` there).
+- `moat project` on Python 3.10 now reads plain TOML settings (Codex) properly instead of searching them as text.
 - GGUF files: programs or other data attached after the model data are reported (`weights.tail`).
 - Version floors: Ollama 0.35.0, llama.cpp b11865.
 - Local web UI for the layers above (no button for `moat scan MODEL` yet).

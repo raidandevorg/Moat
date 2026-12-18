@@ -132,6 +132,20 @@ class TestPaths(Fixture):
         d = g.decide(self.call("read_file", path="../.ssh/id_rsa"))
         self.assertIn("denied pattern", d.reason)
 
+    @unittest.skipIf(os.name == "nt", "a backslash separates folders on Windows")
+    def test_backslash_is_denied_off_windows(self):
+        g = self.gate()
+        for tool, args in (("read_file", {}), ("list_dir", {}), ("write_file", {"content": "x"})):
+            d = g.decide(self.call(tool, path="src\\..\\..\\x.txt", **args))
+            self.assertEqual(d.verdict, "deny", tool)
+            self.assertIn("backslash", d.reason)
+
+    def test_deny_list_ignores_case_on_macos(self):
+        with mock.patch.object(toolgate.sys, "platform", "darwin"):
+            g = self.gate()
+        self.assertEqual(g.decide(self.call("read_file", path=".ENV")).verdict, "deny")
+        self.assertEqual(g.decide(self.call("read_file", path="~/.SSH/id_rsa")).verdict, "deny")
+
     def test_denied_secret_paths_beat_allowlist(self):
         g = self.gate()
         for p in ("~/.ssh/id_rsa", "~/.ssh", os.path.join(self.home, ".aws", "credentials"), ".env",

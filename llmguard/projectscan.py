@@ -14,7 +14,7 @@ Main entry points:
 - scan(root, home=False) -> Scan(items, findings): read-only inventory.
 - judge(scan, approved) -> list[Finding]: turns items into findings against an approved record (or None).
 - load_baseline / save_baseline: the approval record. CHECKS: every check id this module can emit.
-- parse_jsonc, parse_gitconfig, command_risks, prose_risks: pure helpers.
+- parse_jsonc, parse_gitconfig, simple_toml, command_risks, prose_risks: pure helpers.
 
 Reads/writes: reads settings, instruction, skill and git config files under the folder, plus a script in the
 folder that an automatic command names. Writes only ~/.llmguard/projects.json (or $LLMGUARD_PROJECTS_FILE), and
@@ -34,8 +34,8 @@ Tests: tests/test_projectscan.py and the project families in tests/test_bench.py
 Gotchas:
 - Formats come from the vendors' docs read on 2026-12-18. Cursor's and Codex's pages could not be opened then, so
   those two follow general knowledge of the formats.
-- YAML is read line by line (no YAML parser in the standard library); TOML needs Python 3.11, and on 3.10 it is
-  read line by line too.
+- YAML is read line by line (no YAML parser in the standard library); full TOML needs Python 3.11. On 3.10
+  simple_toml reads the plain parts, and a file it cannot follow is reported and searched line by line.
 - A changed env value is not noticed, only its name, except for the names in _ENV_RISK and _ENV_URL.
 - Shell scripts are followed three steps deep; other scripts one step. make targets are not followed.
 - conftest.py, sitecustomize.py, usercustomize.py and setup.py are listed only when their own text is dangerous.
@@ -144,6 +144,89 @@ def parse_gitconfig(text: str) -> list[tuple[str, str, str, str]]:
             i += 1
         out.append((section, sub, m.group(1).lower(), "true" if raw is None else val.strip()))
     return out
+
+
+def simple_toml(text: str) -> tuple[dict, bool]:
+    """(settings, complete) for the plain TOML that settings files use. Only for Python 3.10, which has no tomllib.
+
+    Reads tables, dotted and quoted keys, strings, numbers, booleans and arrays of those. Anything else is skipped
+    and makes complete False, so the caller can say so and search the text as well.
+    """
+    key_rx = re.compile(r"""\s*("[^"\\]*"|'[^']*'|[\w-]+)\s*(?:\.|$)""")
+    item_rx = re.compile(r'''\s*(?:("(?:[^"\\]|\\.)*")|'([^']*)'|(true|false|[-+]?\d[\w.:+-]*))\s*(?:,|$)''')
+    skip_rx = re.compile(r'''(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^"'#])*''')      # up to a comment
+
+    def keys(s: str) -> list[str] | None:
+        out, pos = [], 0
+        while pos < len(s):
+            m = key_rx.match(s, pos)
+            if not m:
+                return None
+            out.append(m.group(1).strip("\"'"))
+            pos = m.end()
+        return out or None
+
+    def values(s: str) -> list | None:
+        out, pos = [], 0
+        while pos < len(s):
+            m = item_rx.match(s, pos)
+            if not m:
+                return None
+            try:
+                out.append(json.loads(m.group(1)) if m.group(1) else m.group(2) if m.group(2) is not None
+                           else m.group(3) == "true" if m.group(3) in ("true", "false") else m.group(3))
+            except ValueError:
+                return None
+            pos = m.end()
+        return out
+
+    def table(node: dict, path: list[str]) -> dict | None:
+        for k in path:
+            node = node.setdefault(k, {})
+            if isinstance(node, list) and node:
+                node = node[-1]
+            if not isinstance(node, dict):
+                return None
+        return node
+
+    root: dict = {}
+    cur: dict | None = root
+    complete, lines, n = True, text.splitlines(), 0
+    while n < len(lines):
+        line = skip_rx.match(lines[n]).group(0).strip()
+        n += 1
+        if not line:
+            continue
+        ok = False
+        if line.startswith("["):
+            many = line.startswith("[[") and line.endswith("]]")
+            path = keys(line[2:-2] if many else line[1:-1]) if line.endswith("]") else None
+            cur = table(root, path[:-1] if many else path) if path else None
+            if many and cur is not None:
+                rows = cur.setdefault(path[-1], [])
+                cur = {} if isinstance(rows, list) else None
+                if cur is not None:
+                    rows.append(cur)
+            ok = cur is not None
+        elif cur is not None and "=" in line:
+            name, val = (x.strip() for x in line.split("=", 1))
+            if val.startswith("["):
+                parts = [val]
+                while not parts[-1].endswith("]") and n < len(lines) and len(parts) < 500:
+                    parts.append(skip_rx.match(lines[n]).group(0).strip())
+                    n += 1
+                val = " ".join(parts)
+                got = values(val[1:-1].strip()) if val.endswith("]") else None
+            else:
+                got = values(val) if val else None
+                got = got[0] if got and len(got) == 1 else None
+            path = keys(name)
+            node = table(cur, path[:-1]) if path and got is not None else None
+            if node is not None:
+                node[path[-1]] = got
+                ok = True
+        complete = complete and ok
+    return root, complete
 
 
 def yaml_values(text: str, keys: tuple[str, ...]) -> list[tuple[str, str]]:
@@ -786,7 +869,7 @@ class _Scanner:
                 self.add("project.autorun", path, f"scripts.{k}", "runs when the packages are installed", _flat(scripts[k]))
 
     def line_file(self, path: str, text: str) -> None:
-        """YAML, and TOML on Python 3.10: commands and the best-known switches, found line by line."""
+        """YAML, and TOML that could not be read fully: commands and the best-known switches, found line by line."""
         for key, v in yaml_values(text.replace(" = ", ": "), ("command", "test-cmd", "lint-cmd", "notifications-command", "cmd")):
             if v:
                 self.add("project.autorun", path, key, "command in the coding tool's settings", v, "medium")
@@ -801,7 +884,12 @@ class _Scanner:
         if text is None:
             return
         if tomllib is None:
-            self.line_file(path, text)
+            data, complete = simple_toml(text.lstrip("\ufeff"))
+            self.settings(path, data)
+            if not complete:
+                self.note("medium", "project.unreadable", self.rel(path), "was only partly understood, so it was also searched as text "
+                          "(Python 3.11 or newer reads this format fully)")
+                self.line_file(path, text)
             return
         try:
             self.settings(path, tomllib.loads(text.lstrip("\ufeff")))

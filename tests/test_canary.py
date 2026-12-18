@@ -119,6 +119,7 @@ class TestPlant(Planted):
         self.assertNotIn(canary_value, json.dumps(rx.received))
         self.assertIn("dns canary resolver listening", out.getvalue())
 
+    @unittest.skipUnless(os.name == "nt", "Windows file attributes")
     def test_decoys_are_marked_not_content_indexed(self):
         state = canary.load_state(self.state)
         for d in state["decoys"]:

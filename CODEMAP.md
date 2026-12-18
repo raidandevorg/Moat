@@ -73,7 +73,7 @@ commit. Data files have no header; their notes are here.
 | `docs/PLAN.md` | Stage gap table, Phases 1-7 (Phase 7 per-item status) and netwatch. |
 | `pyproject.toml` | Packaging (setuptools): distribution `moatguard`, package `llmguard`, commands `moat` and `llmguard`, package data, optional extras `jinja` / `numpy` / `all`. |
 | `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md` | Release notes, contributor rules (headers, code map, tests), private vulnerability reporting. |
-| `.github/workflows/tests.yml` | CI: offline unittest suite on Windows, Linux and macOS, Python 3.10-3.13. Failed tests are repeated as public notes on the run. First run 2026-12-18 failed on all three systems; Windows cause fixed, Linux and macOS still open. |
+| `.github/workflows/tests.yml` | CI: offline unittest suite on Windows, Linux and macOS, Python 3.10-3.13. Failed tests are repeated as public notes on the run. The first runs (2026-12-18) failed on all three systems and led to fixes in the gate and `projectscan`. |
 
 ## Finding check ids
 

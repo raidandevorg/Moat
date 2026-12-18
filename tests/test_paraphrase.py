@@ -24,7 +24,8 @@ Tests: n/a.
 
 Gotchas: the fake paraphraser upper-cases, so "rewritten" means "upper-case" in assertions,
 and code / URLs / inline code staying lower-case proves they were not sent to it. Text that
-contains FAILME makes the fake return an empty reply (an invalid rewrite).
+contains FAILME makes the fake return an empty reply (an invalid rewrite). The proxy writes its log line
+after the reply, so every request waits for its own line; otherwise a late line is taken for the next one's.
 """
 import http.client
 import json
@@ -275,10 +276,11 @@ class ParaphraseProxyTests(unittest.TestCase):
         r = c.getresponse()
         data = r.read()
         c.close()
+        self.last_log()
         return r, data
 
     def last_log(self):
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             lines = self._log_lines()
             if len(lines) > self._seen:
@@ -320,6 +322,7 @@ class ParaphraseProxyTests(unittest.TestCase):
 
     def test_stream_stays_live_per_sentence(self):
         _FakeOllama.hold = True
+        self._seen = len(self._log_lines())
         c = self.conn()
         c.request("POST", "/api/chat", body=json.dumps({"model": "answer"}).encode(),
                   headers={"Authorization": f"Bearer {TOKEN}", "Host": f"127.0.0.1:{self.cfg.bind_port}"})
@@ -333,6 +336,7 @@ class ParaphraseProxyTests(unittest.TestCase):
         _FakeOllama.latch.set()
         r.read()
         c.close()
+        self.last_log()
 
     def test_generate_drops_context(self):
         r, data = self.post("/api/generate", {"model": "answer", "prompt": "hi"})
