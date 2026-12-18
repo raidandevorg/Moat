@@ -25,6 +25,8 @@ Gotchas: StoreWatch is driven by poll_once() by hand (watch_interval=0 means no 
 are bumped explicitly with os.utime so a change is seen even on coarse-timestamp filesystems.
 The /api/v1/status chip set is asserted exactly: Phase 7 added the "netwatch" and "sidechannel"
 chips (counts and fixed words only), so a new chip must be added to that set on purpose.
+The gate's temp root is realpath'ed: the gate denies a path spelled with a Windows short name
+(RUNNER~1 on GitHub's machines) or through a link, even when the folder itself is allowed.
 """
 from __future__ import annotations
 
@@ -241,7 +243,7 @@ class CliTests(unittest.TestCase):
 class GateHookTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = self.tmp.name
+        self.root = os.path.realpath(self.tmp.name)  # see Gotchas
         self.canary = "CANARYvalue7Hq2Zp9Lx4Wd"
         self.vals = os.path.join(self.root, "values.json")
         json.dump([self.canary], open(self.vals, "w"))

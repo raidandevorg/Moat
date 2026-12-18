@@ -5,6 +5,8 @@
 # Rules: offline only (the suite uses temp dirs and loopback servers); never needs secrets.
 # Gotchas: a few tests skip by design (no jinja2 / numpy, atime, symlink privilege); the
 #   "with extras" job installs jinja2 and numpy so those paths run too.
+#   Logs need a GitHub login, so "Show failures" repeats each failed test as a public note on the run
+#   (GitHub keeps at most 10 notes per step).
 name: tests
 
 on:
@@ -37,4 +39,15 @@ jobs:
       - name: CLI starts
         run: moat --help
       - name: Unit tests
-        run: python -m unittest discover -s tests -v
+        shell: bash
+        run: python -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/tests.log"
+      - name: Show failures
+        if: failure()
+        shell: python
+        run: |
+          import os, re
+          path = os.path.join(os.environ["RUNNER_TEMP"], "tests.log")
+          text = open(path, encoding="utf-8", errors="replace").read() if os.path.isfile(path) else ""
+          for part in re.split(r"^={60,}$", text, flags=re.M)[1:11]:
+              part = part.strip()[:3500].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+              print("::error::" + part.encode("ascii", "replace").decode())
