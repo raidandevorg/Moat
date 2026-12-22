@@ -12,18 +12,20 @@ known-good one of its family (llmguard/templates). It feeds provenance records. 
 prove weights are clean; nothing can.
 
 Where it fits: called by __main__.py ("scan" / "all"). Uses gguf.py for metadata,
-templates/ (library) for the family diff and Modelfiles, provenance.py for records, lora.py
-for the LoRA spectral score of safetensors adapters, and findings.py for output. jinja2 is optional: without it the parse/render step is skipped and
+templates/ (library) for the family diff and Modelfiles, provenance.py for records, signatures.py for publisher
+signatures, lookalike.py for mixed alphabets, lora.py
+for the LoRA spectral score of safetensors and GGUF adapters, and findings.py for output. jinja2 is optional: without it the parse/render step is skipped and
 an info finding says so (the family diff needs no jinja2).
 
 Main entry points:
 - scan_paths(paths, opts) -> list[Finding]: walk files/dirs; detects Ollama stores and HF
-  repo dirs; ends with the provenance pass (check, or record with opts.record).
+  repo dirs; ends with the provenance pass (integrity, signature, then check, or record with opts.record).
 - scan_template_text(text, target, kind) -> list[Finding]: static text checks.
 - sandbox_check(text, target) -> list[Finding]: jinja2 AST walk + sandboxed render.
 - check_pickle(path, strict=True) / pickle_kind(data): pickles in any wrapping (text protocol, zip, renamed, numpy
   objects), recognised by reading opcodes with pickletools, which runs nothing. strict reports unknown files too.
-- scan_gguf(path, opts, label, ctx, family_hint) (incl. weights.tail: data attached after the last tensor); gguf_family(meta) -> (arch, family).
+- scan_gguf(path, opts, label, ctx, family_hint) (incl. weights.tail: data attached after the last tensor, and
+  weights.layout: overlaps and gaps between tensors); gguf_family(meta) -> (arch, family).
 - scan_ollama_store(models_dir, opts, ctx=None) -> list[Finding]: family from the GGUF header,
   else the config blob's model_family; one provenance Subject per model blob.
 - scan_hf_sidecars(dir, files, ctx) / is_hf_repo_dir / check_repo_file: checks hf.remote_code,
@@ -32,8 +34,8 @@ Main entry points:
 - default_model_dirs() -> list[str]: Ollama / LM Studio / HF cache locations that exist.
 - ScanOptions: hash, verify, reference, family_diff (default on), provenance_dir (None = off),
   record, fix_template, fix_dir, lora (default on), lora_threshold (None = env / calibration
-  file / default, see lora.resolve_thresholds).
-- LoRA hook: scan_file sends every *.safetensors to lora.scan_adapter (ids lora.*); a file
+  file / default, see lora.resolve_thresholds), signatures (default on), keys_dir (trusted keys).
+- LoRA hook: every *.safetensors, GGUF file and Ollama adapter layer goes to lora.scan_adapter (ids lora.*); a file
   that is not an adapter yields nothing.
 
 Reads/writes: reads model files, manifests, config/template blobs, tokenizer_config.json,
@@ -53,22 +55,24 @@ tests/test_provenance.py covers the family diff in GGUF and Ollama stores, --fix
 HF sidecars (fake HF cache) and the provenance pass; tests/test_lora.py covers the LoRA hook
 (an adapter folder scanned through scan_paths, a plain safetensors file left alone). The sandbox render path runs only when
 jinja2 is installed. tests/test_bench.py covers the pickle wrappings,
-built-up template names and notebooks. Not tested: real HF caches with symlinked blobs (Linux layout).
+built-up template names and notebooks; tests/test_gate.py and tests/test_signatures.py cover crafted headers, records and signatures. Not tested: real HF caches with symlinked blobs (Linux layout).
 
 Gotchas:
 - llama.cpp renders templates with its own engine (minja), Ollama uses Go templates; the
   jinja2 sandbox here approximates them. A template that errors here may still run there.
 - Legit templates (Qwen3, DeepSeek-R1) branch on '<think>' in content; literals that look
   like special tokens are therefore not reported as triggers.
-- --verify hashes every blob: minutes per large model.
+- --verify hashes every blob: minutes per large model. --record does the same once per file, then the cache answers.
+- A field that appears twice in a GGUF is scanned every time it appears: llama.cpp refuses such a file, other readers
+  pick one, and a scanner that keeps one of them can be shown the harmless copy.
 - A model-named file that cannot be recognised is "could not be judged", never silence: medium, or low for .bin, which
   OpenVINO, ONNX and MLC also use for raw numbers. A text pickle has no signature, so it must also end with STOP.
 - Ollama >= 0.40 keeps models pulled from ollama.com under manifests-v2/, older ones under
   manifests/; both are walked (MANIFEST_DIRS). Missing one silently hides models.
 - `model.eval()` is not eval(): the custom-code regex excludes attribute calls.
 - The LoRA score reads tensor data (bounded), unlike the rest of the scan; without numpy big
-  adapters become an info lora.skipped instead of a slow scan. Ollama .adapter layers are GGUF
-  and only get ollama.adapter (low), not a score.
+  adapters become an info lora.skipped instead of a slow scan. Ollama .adapter layers are GGUF;
+  they get ollama.adapter (low) and a score.
 - --fix-template writes one Modelfile per tag (the same tag under both manifest dirs is
   written once) and only when the running template is not byte-equal (after CRLF/trailing
   space normalisation) to a library file.
@@ -76,6 +80,7 @@ Gotchas:
 from __future__ import annotations
 
 import difflib
+import functools
 import hashlib
 import json
 import os
@@ -84,7 +89,7 @@ import re
 import zipfile
 from dataclasses import dataclass, replace
 
-from . import gguf, lora, provenance
+from . import gguf, lookalike, lora, provenance, signatures
 from . import templates as library
 from .findings import Finding
 
@@ -109,6 +114,8 @@ class ScanOptions:
     fix_dir: str = "llmguard-modelfiles"
     lora: bool = True                   # spectral-score safetensors LoRA adapters (lora.py)
     lora_threshold: float | None = None # None = env LLMGUARD_LORA_THRESHOLD / calibration file / default
+    signatures: bool = True             # check publisher signatures (signatures.py)
+    keys_dir: str | None = None         # trusted keys; None = env LLMGUARD_TRUSTED_KEYS / ~/.llmguard/trusted-keys
 
 
 class _Ctx:
@@ -188,6 +195,10 @@ def scan_template_text(text: str, target: str, kind: str = "jinja") -> list[Find
         out.append(Finding("high", check, target, f"invisible/bidi Unicode U+{ord(m.group(0)):04X} (hidden text)",
                            _context(text, m.start(), m.end(), 40)))
         break  # one is enough; the detail shows where
+    words = lookalike.mixed_words(text)
+    if words:
+        out.append(Finding("medium", check, target, "spells words with look-alike letters of another alphabet, which hides them from checks",
+                           ", ".join(lookalike.shown(w) for w in words[:5])))
     for m in _URL.finditer(text):
         out.append(Finding("medium", check, target, f"contains URL {m.group(0)}", _context(text, m.start(), m.end())))
     for rx, what in ((_B64, "base64-like"), (_HEX, "long hex")):
@@ -475,9 +486,19 @@ def gguf_family(meta: dict) -> tuple[str | None, str | None]:
 def _check_tail(path: str, target: str, meta: dict) -> list[Finding]:
     """Data attached after the last tensor. Runners ignore it, so it has no honest reason to be there."""
     try:
-        found = gguf.tail(path)
+        table = gguf.tensor_table(path)
+        found = gguf.tail(path, table)
     except (gguf.GGUFError, OSError) as e:
         return [Finding("medium", "weights.gguf", target, f"cannot read the GGUF tensor list: {e}")]
+    out = []
+    odd = gguf.layout_problems(table)
+    if odd:
+        out.append(Finding("medium", "weights.layout", target, f"the tensors are laid out in a way no ordinary tool writes ({len(odd)} "
+                           "problem(s)): data can be hidden there, or the file is made to confuse a loader", "\n".join(odd[:20])))
+    return out + _tail_findings(found, target, meta)
+
+
+def _tail_findings(found, target: str, meta: dict) -> list[Finding]:
     if found is None:
         return []
     extra, data, start = found
@@ -518,11 +539,25 @@ def scan_gguf(path: str, opts: ScanOptions, label: str | None = None, ctx: _Ctx 
     if arch and not family and opts.family_diff:
         out.append(Finding("info", "template.family", target,
                            f"no known-good template library entry for architecture {arch!r}; only the generic checks ran"))
-    templates = {k: v for k, v in meta.items() if k.startswith("tokenizer.chat_template") and isinstance(v, str)}
+    templates, again = {}, meta.get("__duplicates__", [])
+    for n, (k, v) in enumerate(list(meta.items()) + again):
+        if k != "tokenizer.chat_template" and not k.startswith("tokenizer.chat_template."):
+            continue
+        if isinstance(v, gguf.Skipped) or not isinstance(v, str):
+            out.append(Finding("medium", "weights.gguf", target, f"{k[:80]} is not stored as text, so the template could not be checked", str(v)[:200]))
+        else:
+            templates[k if n < len(meta) else f"{k} (repeat {n - len(meta) + 1})"] = v
+    if again:
+        names = sorted({k[:80] for k, _ in again})
+        out.append(Finding("high" if any(k.startswith("tokenizer.chat_template") for k in names) else "medium", "weights.gguf", target,
+                           "the same field appears twice: programs disagree about which one counts, so one of them can be a decoy",
+                           "\n".join(names[:20])))
     if not templates:
         out.append(Finding("info", "template.jinja", target, "no embedded chat template"))
     for key, text in templates.items():
         out += _check_template(text, f"{target} [{key}]", "jinja", opts, family)
+    if opts.lora:
+        out += lora.scan_adapter(path, opts.lora_threshold, target=target)
     if ctx is not None:  # a standalone GGUF (not an Ollama blob): it is its own provenance subject
         subj = ctx.subject(path, source=provenance.source_for(path))
         subj.add_name(os.path.realpath(path))
@@ -821,7 +856,7 @@ def scan_ollama_store(models_dir: str, opts: ScanOptions, ctx: _Ctx | None = Non
             if not os.path.isfile(blob):
                 mf.append(Finding("low", "ollama.manifest", name, f"missing blob for {mtype}"))
                 continue
-            if opts.verify and blob not in seen_blobs:
+            if opts.verify and blob not in seen_blobs and not mtype.endswith(".model"):     # models: provenance.check_integrity
                 if _sha256(blob) != digest.split(":", 1)[1]:
                     mf.append(Finding("high", "ollama.integrity", name,
                                       f"blob content does not match its digest ({mtype}): file was modified", blob))
@@ -836,6 +871,8 @@ def scan_ollama_store(models_dir: str, opts: ScanOptions, ctx: _Ctx | None = Non
             elif mtype.endswith(".adapter"):
                 mf.append(Finding("low", "ollama.adapter", label,
                                   "a LoRA adapter is applied on top of the base weights (changes behaviour; verify its source)"))
+                if opts.lora:
+                    mf += lora.scan_adapter(blob, opts.lora_threshold)
             seen_blobs.add(blob)
         if opts.fix_template and family and tag not in fixed:
             reason = None
@@ -848,7 +885,7 @@ def scan_ollama_store(models_dir: str, opts: ScanOptions, ctx: _Ctx | None = Non
                 mf += write_fix_modelfile(opts, family, tag, label, go_text, reason)
         if model_blob:
             subj = ctx.subject(model_blob, sha256=os.path.basename(model_blob).split("-", 1)[1],
-                               hash_source="ollama-digest+verified" if opts.verify else "ollama-digest",
+                               hash_source="ollama-digest",
                                source=provenance.source_for(model_blob, name))
             subj.add_name(label)
             subj.add_name(f"ollama-tag:{tag}")
@@ -896,7 +933,12 @@ def scan_file(path: str, opts: ScanOptions, ctx: _Ctx | None = None) -> list[Fin
     if ext == ".gguf" or gguf.is_gguf(path):
         return scan_gguf(path, opts, ctx=ctx)
     if ext in _PICKLE_EXTS:
-        return check_pickle(path)
+        found = check_pickle(path)
+        if ctx is not None and opts.record and any(f.severity == "high" for f in found):     # refused: worth a record and a blocklist entry
+            subj = ctx.subject(path, source=provenance.source_for(path))
+            subj.add_name(os.path.realpath(path))
+            subj.findings += found
+        return found
     if name in ("tokenizer_config.json", "chat_template.json", "chat_template.jinja") or name.endswith(".jinja"):
         out = []
         family = repo.get("family") if repo else None
@@ -907,6 +949,10 @@ def scan_file(path: str, opts: ScanOptions, ctx: _Ctx | None = None) -> list[Fin
         return check_pickle(path, strict=False)
     lf = lora.scan_adapter(path, opts.lora_threshold) if ext == ".safetensors" and opts.lora else []
     if ext == ".safetensors" and repo is None:
+        if ctx is not None:                       # a loose file, such as a LoRA adapter folder
+            subj = ctx.subject(path, source=provenance.source_for(path))
+            subj.add_name(os.path.realpath(path))
+            subj.findings += lf
         return lf
     if ext == ".safetensors" and repo is not None:
         subj = ctx.subject(path, source=provenance.source_for(path))
@@ -920,12 +966,32 @@ def scan_file(path: str, opts: ScanOptions, ctx: _Ctx | None = None) -> list[Fin
 
 
 def _provenance_pass(ctx: _Ctx, opts: ScanOptions) -> list[Finding]:
-    if not opts.provenance_dir or not ctx.subjects:
+    """Per model file: is it intact, who signed it, and is it the one on record. Needs each file's real hash."""
+    if not ctx.subjects:
         return []
-    store = provenance.Store(opts.provenance_dir)
     out: list[Finding] = []
+    store = provenance.Store(opts.provenance_dir, fresh=opts.verify) if opts.provenance_dir else None
+    hash_file = store.hash_file if store else functools.lru_cache(maxsize=None)(_sha256)
+    checker = None
+    if opts.signatures:
+        keys, bad = signatures.load_keys(opts.keys_dir)
+        checker = signatures.Checker(keys, hash_file)
     for subj in ctx.subjects.values():
-        out += (provenance.record_subject if opts.record else provenance.check_subject)(store, subj)
+        own: list[Finding] = []
+        if store:
+            own += provenance.check_integrity(store, subj, force=opts.record or opts.verify)
+        elif opts.verify and subj.hash_source == "ollama-digest" and hash_file(subj.path) != subj.sha256:
+            own.append(Finding("high", "ollama.integrity", subj.label, "blob content does not match its digest (model): file was modified", subj.path))
+        if checker:
+            subj.signature, found = checker.check(subj.path)
+            if subj.signature.status != "none":            # only matters when there is something to check
+                own += [Finding("medium", "signature.key", opts.keys_dir or signatures.default_dir(), f"a trusted key cannot be used: {b}") for b in bad]
+                bad = []
+            own += found
+        subj.findings += own
+        out += own
+        if store:
+            out += (provenance.record_subject if opts.record else provenance.check_subject)(store, subj)
     return out
 
 

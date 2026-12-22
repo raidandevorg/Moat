@@ -49,7 +49,7 @@ Homepage = "https://github.com/raidandevorg/Moat"
 Issues = "https://github.com/raidandevorg/Moat/issues"
 
 [tool.setuptools]
-packages = ["llmguard", "llmguard.templates"]
+packages = ["llmguard", "llmguard.guest", "llmguard.templates"]
 
 [tool.setuptools.package-data]
 llmguard = ["probes.json", "toolgate_policy.example.json", "ui/*.html", "ui/*.js", "ui/*.css"]

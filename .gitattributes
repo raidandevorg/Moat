@@ -2,3 +2,4 @@
 moat text eol=lf
 *.sh text eol=lf
 *.cmd text eol=crlf
+deploy/hyperv/init text eol=lf

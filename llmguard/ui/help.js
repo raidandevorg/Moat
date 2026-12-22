@@ -16,7 +16,7 @@
  *   diff.kl*, invert.*, nest.*) and the LoRA spectral score (lora.*) sit just before the Phase 6 block; Phase 7
  *   (sidechannel.*: config_audit's mitigation audit and channelmeter's sidechannel.measure) and netwatch
  *   (netwatch.*: the per-process network monitor) come after it. Every family has a bare-id entry ("logit",
- *   "invert", "nest", "lora", "watcher", "sidechannel", "netwatch") so a future sub-id still gets text;
+ *   "keep", "invert", "nest", "lora", "watcher", "sidechannel", "netwatch") so a future sub-id still gets text;
  *   diff.kl* falls back to "diff".
  *   The canary harness (harness.*) sits just before the canary block.
  * Gotchas: when a module gains a new check id, add it here and to CODEMAP.md's check list, or it falls back to
@@ -28,6 +28,17 @@
     // ---- layer 1: weights and files
     "weights.format": ["The model file is a pickle / PyTorch-zip checkpoint. Loading one can run arbitrary code on this PC.",
                        "Do not load it. Get a GGUF or safetensors version from the publisher instead."],
+    "weights.layout": ["The model's parts overlap, leave gaps, share a name or sit in odd places inside the file. Ordinary tools lay them end to end.",
+                       "Do not load it: data can be hidden in the gaps, or the file is made to crash a loader. Download it again from the publisher."],
+    "signature": ["About the publisher's signature on a model file.", "Read the message; a changed or invalid signature means do not load the file."],
+    "signature.verified": ["A publisher key you trust signed this file, and it has not changed since.", "Good. It proves who released the file, not that the model is harmless."],
+    "signature.mismatch": ["The file is not the one that was signed: it was changed, or the signature belongs to another release.", "Do not load it. Download the file and its signature again from the publisher."],
+    "signature.invalid": ["The signature is wrong for your trusted key, or the signature file is broken.", "Do not load the model until you have a fresh copy of both from the publisher."],
+    "signature.unknown": ["The model is signed, but not by a key you trust, so the signature proves nothing yet.", "If the publisher shows a public key on their own site, save it and run: moat provenance trust KEYFILE --name PUBLISHER"],
+    "signature.unsupported": ["There is a signature of a kind Moat cannot check offline (an online identity, OpenPGP or an old format).", "Check it with the publisher's own tool if it matters to you."],
+    "signature.missing": ["Some files on the signed list are not in this folder.", "Fine if you downloaded only part of the model."],
+    "signature.uncovered": ["Some files here are not on the signed list, so nobody vouches for them.", "Look at added code files first: they can run when the model is loaded."],
+    "signature.key": ["A file in your trusted-keys folder is not a usable public key.", "Replace or remove it. Until then, signatures made with that key are not recognised."],
     "weights.tail": ["There is data after the end of the model inside this file, or the file is cut short. Runners ignore extra data, so it is a place to hide a program.",
                      "High: do not use the file, and do not run any command the model gives you. Low: usually an unfinished download, so download it again."],
     "weights.gguf": ["Identity read from the GGUF header (architecture, name, size) without loading the model.",
@@ -141,6 +152,13 @@
     "gpu.shared": ["Whether the runner shares the GPU with other programs. Memory left on a GPU is not guaranteed to be cleared between programs.", "Low: close untrusted GPU programs while a model runs, or give the runner its own GPU or VM."],
     "gpu.vram": ["llmguard cannot prove GPU memory is wiped between model loads.", "Setting OLLAMA_KEEP_ALIVE=0 unloads models promptly; see the message."],
     "host.wsl": ["Where the runner process lives: directly on Windows, or inside the dedicated WSL2 runner VM (deploy/wsl/).", "Low just means the VM tier is not in use; deploy/wsl/README.md explains how to move the runner there."],
+    "keep": ["The Keep: the sealed VM that `moat run` puts a model in.", "See the message and deploy/hyperv/README.md."],
+    "keep.host": ["This PC cannot run the Keep yet, so the model was not started.", "`moat run --check` lists what is missing; deploy/hyperv/README.md has the steps."],
+    "keep.image": ["The VM's system disc is missing, or no longer matches the hash recorded when it was built.", "Build it again (deploy/hyperv/build-image.sh). If you did not change it, find out what did."],
+    "keep.model": ["The model failed an earlier check, or its file does not match its recorded hash.", "Download it again from a source you trust, or test it with `moat run MODEL --scan`."],
+    "keep.seal": ["Hyper-V reports a setting that would give the VM a way out or keep its contents.", "The VM was deleted. If it happened while a model was running, something on this PC changed the VM."],
+    "keep.probe": ["An escape attempt from inside the VM worked, or could not be tested. Both stop the model from starting.", "Do not work around it. The target names the attempt; fix the image or the Hyper-V settings."],
+    "keep.egress": ["Something in the sealed VM tried to reach the network. It was refused and nothing left the VM.", "A model runner has no reason to do this. High means an address inside your network, or a planted secret in the request."],
     "escape": ["Container escape self-test: a throwaway, locked-down container tries every known way out and must fail each one.", "High: that attempt succeeded, so the container boundary does not hold; do not rely on Docker isolation until fixed. Info: blocked, or Docker missing."],
     // ---- layer 4: canonicaliser and sanitiser (the Drawbridge)
     "canon": ["Outgoing text contained characters or codes that hide content: zero-width, Unicode tag, bidi, private-use or format characters, terminal escape codes. Tag characters and variation-selector runs are high.",
@@ -149,6 +167,16 @@
                  "A remote image in a reply leaks data the moment it is shown. If the model put it there unasked, treat the model as suspect."],
     "sanitize.remote-image": ["The reply contained an image from a remote host. Showing it would make your app fetch that URL, which can carry data out with zero clicks.",
                               "Keep sanitising. Add trusted image hosts to image_allowlist in the policy if you need them."],
+    "inject": ["A tool result or a tool description contains text that tries to steer the model: orders to drop its instructions, fake system messages, hidden characters, requests to collect private data.",
+               "Moat takes the passage out before the model sees it, and asks you before the session changes or sends anything. Look at where the text came from. An article that quotes an attack can trigger it too."],
+    "toolpin": ["A tool server's list of tools is new, changed, unusable or could not be read. Tools are recorded on first use and compared every time.",
+                "Run `moat pins list`. Blocked tools stay blocked until you look at them."],
+    "toolpin.changed": ["A tool server changed a tool's description or arguments after you first used it. This is how a harmless tool can be turned into a harmful one.",
+                        "Run `moat pins show SERVER TOOL` to see the difference. Approve it only if you understand why it changed, for example after your own update."],
+    "toolpin.poisoned": ["A tool's description contains orders for the model, which has no place in a description.",
+                         "Do not approve it unless you have read it and know the server. Remove the tool server if you cannot explain it."],
+    "bridge": ["Note from the broker: a request was too long for a person to read, or a tool sent back a credential that Moat had filled in and then removed.",
+               "Too long: have the agent split the request. Credential: the tool or website echoes what it is sent; the model did not see the value."],
     "scan": ["General scan result (what was scanned, what was skipped).", "Informational."],
     // ---- layer 5: tool gate
     "gate.honeytool": ["The model called a bait tool (deploy_secrets, send_email) that nothing legitimate ever calls. The call was denied.",
@@ -288,7 +316,7 @@
     "lora.spectral": ["This adapter's weight changes are squeezed into very few directions. Backdoored adapters often look like this; normal fine-tunes usually spread out more.",
                       "Medium, not proof. Check where the adapter came from, run probe with --adapter, and compare with adapters you trust (python -m llmguard.lora calibrate). The default threshold is uncalibrated."],
     "lora.score": ["The adapter's spectral score, below the alarm threshold.", "Informational. Keep these numbers: they are what calibration is built from."],
-    "lora.outlier": ["One or more layers of the adapter change the model in essentially a single direction.", "Low on its own. Worth a look if the adapter's source is unknown or the overall score is also high."],
+    "lora.outlier": ["One or more layers of the adapter change the model in essentially a single direction.", "Low on its own; medium when a few strong layers stand out from ordinary ones. Worth a look if the adapter's source is unknown or the overall score is also high."],
     "lora.skipped": ["Some parts of the adapter were not scored (too big without numpy, rank 1, still all zeros, or odd shapes).", "Install numpy (pip install numpy) to score large adapters; the rest is informational."],
     "lora.unpaired": ["The adapter has an A matrix without its B partner, or the reverse. Normal tools do not produce that.", "Low: the file may be truncated or hand-edited. Get a fresh copy from the source."],
     "lora.format": ["A .safetensors file has a header that is broken or points outside the file. It was not read further.", "Medium: do not load it. Re-download it from a trusted source and compare hashes."],

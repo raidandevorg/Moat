@@ -280,7 +280,7 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(len(recs), 1, "same blob under manifests/ and manifests-v2/ is one record")
         rec = recs[0]
         self.assertEqual(rec["sha256"], os.path.basename(model)[7:])
-        self.assertEqual(rec["hash_source"], "ollama-digest")
+        self.assertEqual(rec["hash_source"], "ollama-digest+verified", "recording hashes the blob for real")
         self.assertEqual(rec["source"]["kind"], "ollama")
         self.assertIn("ollama-tag:q:4b", rec["names"])
         self.assertEqual(rec["template_sha256"], library.text_sha256(QWEN3_GO))

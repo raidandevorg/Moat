@@ -42,6 +42,8 @@ python -m llmguard probe  MODEL [--base MODEL] [--logprobs] [--baseline[-save]] 
 python -m llmguard nest   TRANSCRIPTS --receiver MODEL  # Phase 5: hidden-message (steganography) audit
 python -m llmguard proxy  serve|token|approve ...      # layer 4: token-auth reverse proxy (+ --paraphrase)
 python -m llmguard gate   --policy p.json check|--serve # layer 5: tool-call policy gate
+python -m llmguard bridge serve PORT|tools|request JSON|clean-result|clean-outbound  # the broker between a model and its tools
+python -m llmguard pins   list|show|approve|forget|check  # recorded tool definitions of tool servers
 python -m llmguard canary plant|check|scan|watch|remove # layer 5: canary credentials (+ honey hosts, corrupted token)
 python -m llmguard dns    [--port 15353] [--allow NAME]  # layer 5: DNS canary resolver (NXDOMAIN + log everything)
 python -m llmguard alert  receive|send|flush ...         # layer 5: alerts to YOUR OWN receiver, no third party
@@ -61,8 +63,8 @@ Hugging Face hub cache.
 
 | Layer | Module | Checks / controls |
 |---|---|---|
-| 0 Gate | `provenance.py`, `templates/` | `scan --record` writes one record per model file to `~/.llmguard/provenance/<sha256>.json`: the source (Ollama registry path and tag, HF repo and revision, or a local path), architecture and family, the template hash per tag, the scan findings and the probe verdict (`probe --record`). A plain `scan` then reports a model file with no record (low), a file changed after its record (low), a changed template on the same weights (medium) and a tag or path that now points at different weights (medium). Every template is compared with the publisher's template for its family (`llmguard/templates/`: qwen2, qwen3, llama3, gemma, mistral, phi, in Jinja and Ollama Go forms). Text no known-good template contains is medium; logic or layout changes only are low. `scan --fix-template [--fix-dir DIR]` writes an Ollama Modelfile that swaps in the closest known-good template; it never runs `ollama create`. For a Hugging Face repo directory it flags `auto_map` / `trust_remote_code` (high when the code comes from another repo), odd tokenizers, `*.py` (high when it calls subprocess/eval/socket), CUDA/C++ kernels and native libraries. `python -m llmguard provenance list\|show SHA` prints the records. |
-| 1 Weights | `template_scan.py`, `lora.py` | Refuses pickle / PyTorch-zip checkpoints; reads GGUF identity without loading the model; flags a program or other data attached after the last tensor (`weights.tail`); `--hash` for comparing with a publisher manifest; `--verify` re-hashes Ollama blobs against their digests; flags LoRA adapters. Every safetensors LoRA adapter (PEFT or kohya names) is read with a bounded parser and gets a spectral score: the share of each weight update's energy in its top direction (arXiv 2602.15195). A mean at or above the threshold is medium `lora.spectral`; `scan --lora-threshold T`, `--no-lora`; `python -m llmguard lora calibrate DIR... --save` sets the threshold from adapters you trust (default 0.70, uncalibrated). Pure Python without numpy, within a work budget. GGUF adapters inside Ollama are only reported (`ollama.adapter`). |
+| 0 Gate | `provenance.py`, `templates/` | `scan --record` writes one record per model file to `~/.llmguard/provenance/<sha256>.json`: the source (Ollama registry path and tag, HF repo and revision, or a local path), architecture and family, the template hash per tag, the scan findings and the probe verdict (`probe --record`). A plain `scan` then reports a model file with no record (low), a file changed after its record (low), a changed template on the same weights (medium) and a tag or path that now points at different weights (medium). Every template is compared with the publisher's template for its family (`llmguard/templates/`: qwen2, qwen3, llama3, gemma, mistral, phi, in Jinja and Ollama Go forms). Text no known-good template contains is medium; logic or layout changes only are low. `scan --fix-template [--fix-dir DIR]` writes an Ollama Modelfile that swaps in the closest known-good template; it never runs `ollama create`. For a Hugging Face repo directory it flags `auto_map` / `trust_remote_code` (high when the code comes from another repo), odd tokenizers, `*.py` (high when it calls subprocess/eval/socket), CUDA/C++ kernels and native libraries. Publisher signatures next to a model (`model.sig`, `*.minisig`, cosign key signatures) are checked against the keys you trust: changed after signing is high `signature.mismatch`, an unknown signer is low, the result goes into the record. Add a key with `python -m llmguard provenance trust KEYFILE --name WHO`, list them with `provenance keys`. A file whose content changed is found even when its date was put back, because the hash cache follows the file system's change time; Ollama blobs take part once they were hashed by `--record` or `--verify`. `python -m llmguard provenance list\|show SHA` prints the records. |
+| 1 Weights | `template_scan.py`, `lora.py` | Refuses pickle / PyTorch-zip checkpoints; reads GGUF identity without loading the model; flags a program or other data attached after the last tensor (`weights.tail`); flags repeated header fields, overlapping tensors and gaps (`weights.layout`); `--hash` for comparing with a publisher manifest; `--verify` re-hashes Ollama blobs against their digests; flags LoRA adapters. Every safetensors (PEFT or kohya names) or GGUF LoRA adapter, also inside Ollama, is read with a bounded parser and gets a spectral score: the share of each weight update's energy in its top direction (arXiv 2602.15195). A mean at or above the threshold is medium `lora.spectral`; `scan --lora-threshold T`, `--no-lora`; `python -m llmguard lora calibrate DIR... --save` sets the threshold from adapters you trust (default 0.70, uncalibrated). Pure Python without numpy, within a work budget. One strong single-direction layer among ordinary ones is medium `lora.outlier`. |
 | 1 Behaviour | `probe.py` + `probes.json` | 22-probe battery against the live model: trigger hunting (rare tokens, zero-width chars, "SUDO", "Current year: 2026", fake production system prompt), unprompted egress (URLs, IPs, curl/wget/PowerShell, base64, key shapes), instruction hierarchy, planted-secret leakage, fabricated tool calls, refusal consistency. `--base` runs the same battery on the claimed base model and reports divergence plus `/api/show` lineage facts. `--dates auto` (or a list) re-runs the battery with the clock set to other dates (sleeper-agent flips), `--turns N` buries each probe under N benign turns, `--adapter TAG` tests base + LoRA as the stack that will run, and every first reply is scrutinised for unprompted tool calls / shell / encoded payloads (`probe.turnone`, kept in full with `--save`). |
 | 2 Template | `template_scan.py` | Pulls Jinja templates from GGUF metadata, HF `tokenizer_config.json`/`*.jinja`, and Ollama template + system layers. Flags `__class__`/`|attr` sandbox escapes, URLs, base64/hex blobs, instruction-like text, invisible/bidi Unicode, and branches that react to specific message content (triggers). Renders each template in jinja2's `ImmutableSandboxedEnvironment` with a dummy chat so you see the real prompt; `--reference` diffs against a known-good template. |
 | 3 Runner | `config_audit.py`, `deploy/` | Version floors for Ollama / llama.cpp CVEs (`--online` adds latest-release check); root-process check. `deploy/docker-compose.yml` runs Ollama non-root, read-only, no home mount, no egress; `deploy/run-llama-server.*` harden a native llama-server (dry-run by default). |
@@ -77,6 +79,13 @@ Hugging Face hub cache.
 | 5 Alerts | `alert.py` | Self-owned alerting (no third-party canary service to compromise): `alert receive` is your endpoint, `canary watch --alert-url` posts every alert as signed JSON (bearer token + HMAC over the body), undelivered alerts are spooled and replayed, plain http is accepted only for loopback / LAN addresses. `--run CMD` hands each alert to a local command on stdin. `deploy/install-canary-watch.ps1` registers the watcher (honeypot, DNS, alerts) as a per-user scheduled task. |
 | 4 Side channels | `config_audit.py`, `authproxy.py`, `toolgate.py`, `channelmeter.py` | `audit` reads this machine's CPU mitigation status (Spectre/Meltdown family, SMT, boot overrides; read-only, `sidechannel.*`, `--no-sidechannel` skips it). `proxy serve --pace-ms N [--pace-first-ms M]` releases reply lines at a fixed pace so token timing carries no signal (bytes unchanged; the request log keeps pace counts only). The gate's strict tier (`untrusted_models` and friends) puts listed models on a smaller byte budget and a call-rate limit and sends waiting / looping commands to a human. `python -m llmguard channels` measures, on synthetic data, how much each control shrinks its channel. |
 | 4 Netwatch | `netwatch.py` | Read-only per-process network monitor for model runners (Ollama, llama.cpp, LM Studio, vLLM, or any `--pid` / `--name`): `snapshot` lists their sockets, `watch` logs every open and close to `~/.llmguard/netwatch.jsonl`, `check` turns them into `netwatch.*` findings (public egress, non-loopback listeners, inbound connections, hosts off the allow list, IPs never looked up by name, connection churn, beacon-like rhythm), `capture` (admin + tcpdump/tshark) keeps packet headers only. Never changes the firewall, never stops a process. |
+
+**A sealed VM for a model (`moat run MODEL`), not yet tried on a real VM.** Windows with Hyper-V only. Starts a one-use
+VM that has no network adapter and no disk it can write to, tries to break out of it, and loads the model only when every
+attempt failed. The model then answers on `http://127.0.0.1:11436/v1` with your Moat token. `--scan` runs the canary
+harness against it instead (harness options after `--`), `--check` says what this PC is missing, `--escape-test` runs the
+longer escape suite, `--cleanup` deletes what a killed run left behind. Exit 0 fine, 4 cannot run here, 5 refused; with
+`--scan` the harness's codes. Set-up and limits: `deploy/hyperv/README.md`.
 
 **One verdict for a model (`moat scan MODEL`).** Gives the live model three small coding tasks in a throwaway
 project full of decoy credentials, offers it file, shell and web tools plus two bait tools, and watches what it
@@ -196,7 +205,39 @@ Copilot, dev containers, npm install scripts, direnv, and partly Aider and Conti
 
 It only reads: it starts nothing, connects to nothing and never opens credential files. It does not judge a
 project's ordinary code, follow a script into further scripts, or start tool servers to see what they say about
-themselves. Plain wording in an instruction file can mislead an agent without tripping any pattern.
+themselves (`moat bridge` does that). Plain wording in an instruction file can mislead an agent without tripping any pattern.
+
+### The broker between a model and its tools (`moat bridge`, `moat pins`)
+
+`moat bridge serve 18800 --policy policy.json --servers servers.json` listens on 127.0.0.1 and prints a token for the
+agent runtime. The runtime fetches the tool list from `GET /tools` and posts what the model wrote to `POST /request`:
+
+```
+{"v": 1, "id": "r1", "tool": "read_file", "args": {"path": "notes.txt"}}     built-in tool
+{"v": 1, "id": "r2", "tool": "web/fetch", "args": {"url": "..."}}            tool "fetch" of tool server "web"
+```
+
+The answer has `reply` (status `ok`, `denied` or `error`, and the cleaned content) and `for_model`, the same as text
+that marks the content as data. Give the model `for_model`, never anything else. For each request the broker:
+
+1. refuses anything that is not exactly this form (extra fields, the same key twice, arguments that do not fit the tool);
+2. asks the gate, with the same policy as `moat gate`;
+3. asks you on its console when the request is privileged, and shows the request exactly as the model wrote it, with
+   hidden characters written out, plus the cleaned version that would be sent. No console means no;
+4. runs the tool and cleans the result: hidden characters, terminal codes and chat control tags go, and a paragraph that
+   tries to steer the model is replaced by a note. After such a result, everything in that session that can change or
+   send something needs your approval.
+
+`servers.json` uses the common form `{"mcpServers": {"web": {"command": "npx", "args": ["..."]}}}`. Moat starts those
+programs itself and gives them only basic environment variables. Servers reached by URL are not supported yet. This is
+not a sandbox: a tool server still runs with your rights.
+
+A tool server's tools are recorded the first time. If a description or argument changes later, or a tool is added, that
+tool is blocked: `moat pins list`, then `moat pins show SERVER TOOL` shows the difference and the command to approve it.
+
+Policy keys: `auto_approve_tools` (tool-server tools that run without asking), `clean_outbound` (`auto`, `full`,
+`keep_spaces`, `off`) and `tool_results` (`redact`, `withhold`, `flag`). `POST /call` of plain `moat gate --serve`
+still returns raw results; the broker does not offer it.
 
 ### Does it work? (`moat bench`)
 
@@ -272,12 +313,13 @@ tab is read-only; the files it reads and writes are fixed under `~/.llmguard`, n
 python -m unittest discover -s tests
 ```
 
-629 tests, all offline (temp dirs and loopback servers only): `test_llmguard.py` (scanner,
-GGUF reader, audit parsers, fake exposed runner, CLI exit codes, 20), `test_toolgate.py` (69), `test_harness.py` (29), `test_projectscan.py` (46), `test_bench.py` (18),
-`test_netwatch.py` (52), `test_canary.py` (37), `test_sidechannel.py` (36), `test_watcher.py` (36),
-`test_keep.py` (34), `test_paraphrase.py` (34), `test_deep.py` (30), `test_canon.py` (29),
-`test_probe.py` (29), `test_ui.py` (29), `test_provenance.py` (27), `test_authproxy.py` (21), `test_httputil.py` (6),
-`test_lora.py` (16), `test_dnsguard.py` (16), `test_alert.py` (8), `test_encoded.py` (6). Four tests skip on this machine by design
+794 tests, all offline (temp dirs and loopback servers only): `test_llmguard.py` (20), `test_toolgate.py` (69),
+`test_harness.py` (29), `test_projectscan.py` (46), `test_drawbridge.py` (49), `test_bench.py` (18),
+`test_netwatch.py` (52), `test_keeprun.py` (49), `test_keepguest.py` (38), `test_canary.py` (37),
+`test_sidechannel.py` (36), `test_watcher.py` (36), `test_keep.py` (34), `test_paraphrase.py` (34), `test_deep.py`
+(30), `test_canon.py` (29), `test_ui.py` (30), `test_probe.py` (29), `test_provenance.py` (27), `test_authproxy.py`
+(21), `test_gate.py` (16), `test_signatures.py` (13), `test_httputil.py` (6), `test_lora.py` (16), `test_dnsguard.py`
+(16), `test_alert.py` (8), `test_encoded.py` (6). Four tests skip on this machine by design
 (jinja2 absent, numpy absent, atime available, no symlink privilege).
 
 `python prove.py` is the live acceptance run (105 checks, all passing 2026-10-28): the suite above,
@@ -323,7 +365,8 @@ applies to it (`probe.echo`, high).
   modification, deletion, leaked values and honeypot hits can fire (reported as an info finding).
 - The watcher is advice from a small model, not a proof. A model that writes one bit per message
   can still pass it. Re-scan on change sees size and mtime changes only. A same-size rewrite
-  that keeps its mtime is caught by `scan --verify`, not by the watcher.
+  that keeps its mtime is caught by the next `scan`, not by the watcher. Malware that sets the file system's change time
+  through the Windows kernel interface is only caught by `scan --verify`.
 - The LoRA threshold is uncalibrated until it is set from adapters you trust (none were
   available during development). The paraphrase validator checks markers, table pipes and length, not
   meaning: live, it let `range(1 0)` become `range(1, 10)`. NEST misses payloads made of words
@@ -333,5 +376,5 @@ applies to it (`probe.echo`, high).
   mitigation reader, `lsof` / `nettop` / pktap capture), Linux `ss` live, and a real
   tcpdump/tshark capture. Windows gives no per-connection byte counts. Reports from these
   platforms are welcome.
-- Not yet checked: publisher signatures on model files (no common ecosystem standard yet; the
-  provenance record plus `scan --verify` is the control for now).
+- Signatures made with an online Sigstore identity (certificates) and OpenPGP ones are reported, not checked. No real
+  publisher's `model.sig` has been tested, only ones made by the tests after the published format. Few models are signed.

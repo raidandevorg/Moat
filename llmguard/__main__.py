@@ -7,15 +7,17 @@ Purpose: Command line for llmguard. "audit" checks how local LLM runners are exp
 canary harness, which has its own options and exit codes (0 clean, 1 suspicious, 2 quarantined,
 3 inconclusive, 4 error).
 "probe", "proxy", "gate", "canary", "dns", "alert", "ui", "provenance", "escape", "nest",
-"watcher", "lora", "channels", "netwatch", "project" and "bench" hand the remaining argv to probe.py, authproxy.py,
+"watcher", "lora", "channels", "netwatch", "project", "bridge", "pins" and "bench" hand the remaining argv to probe.py, authproxy.py,
 toolgate.py, canary.py, dnsguard.py, alert.py, ui.py, provenance.py, escapecheck.py, nest.py
 (Phase 5 NEST receiver-vs-sentinel audit of probe transcripts), watcher.py (Phase 6 caged
 watcher), lora.py (LoRA spectral score / calibration), channelmeter.py (Phase 7 benign channel
 capacity benchmark; --seed, --pace-ms, --json; exit 0 all reduced, 1 not, 2 bad args) and
 netwatch.py (read-only per-process network monitor: snapshot|check|watch|capture|summary).
+"run" goes to keep.py: a model inside a sealed Hyper-V VM (exit 4 = cannot run here, 5 = refused, else the scan's code).
 "bench" goes to bench.py: known-bad and known-clean samples through every control (exit 1 = a miss, false alarm or
 unjudged sample, 4 = usage error). "project" goes to projectscan.py: what a coding tool, editor or git can run by itself in a folder
-(exit 4 = not a folder, or a damaged approval record).
+(exit 4 = not a folder, or a damaged approval record). "bridge" goes to drawbridge.py, the broker between a model and its
+tools; "pins" goes to toolpin.py, the recorded tool definitions of tool servers.
 `proxy serve` takes the Phase 7 --pace-ms / --pace-first-ms in authproxy's own parser. Prints a
 report (or JSON) and sets an exit code CI or a scheduled task can act on. scan/all flags beyond the path list: --hash, --verify, --reference FILE,
 --record, --no-provenance, --provenance-dir DIR, --no-family-diff, --fix-template, --fix-dir DIR,
@@ -44,7 +46,7 @@ given. Paths and network access as described in the two scanners.
 Rules and invariants: never modifies anything it scans; never runs ollama; --online is the
 only switch that reaches the internet; --escape-test is the only switch that starts a container.
 
-Tests: tests/test_bench.py covers the `bench` hand-over; tests/test_projectscan.py covers the `project` hand-over; tests/test_harness.py covers the `scan MODEL` hand-over; tests/test_llmguard.py runs main() on a
+Tests: tests/test_drawbridge.py covers the `bridge` and `pins` hand-over; tests/test_keeprun.py covers the `run` hand-over; tests/test_bench.py covers the `bench` hand-over; tests/test_projectscan.py covers the `project` hand-over; tests/test_harness.py covers the `scan MODEL` hand-over; tests/test_llmguard.py runs main() on a
 synthetic model dir and checks exit codes
 (with LLMGUARD_PROVENANCE_DIR pointed at a temp dir); tests/test_provenance.py runs
 scan --record and `provenance list/show`; tests/test_lora.py covers the scan hook through
@@ -71,6 +73,7 @@ from .findings import SEVERITIES, Finding, render_text, to_json
 
 # Subcommands handled by their own module's main(argv); the rest of the argv is passed through untouched.
 DELEGATED = {
+    "run": ("keep", "run a model inside the Keep: a sealed, one-use VM with no network (Windows with Hyper-V)"),
     "probe": ("probe", "behavioral probe battery against a model on the local runner (layer 1)"),
     "proxy": ("authproxy", "token-auth reverse proxy in front of the runner (layer 4)"),
     "gate": ("toolgate", "tool-call policy gate / credential broker / egress DLP (layer 5)"),
@@ -86,6 +89,8 @@ DELEGATED = {
     "channels": ("channelmeter", "benign benchmark: how much each Phase 7 control cuts channel capacity"),
     "netwatch": ("netwatch", "per-process network monitor for runners: snapshot|check|watch|capture|summary (read-only)"),
     "project": ("projectscan", "what a project's hooks, tasks, tool servers, skills and git settings can run by themselves"),
+    "bridge": ("drawbridge", "the broker between a model and its tools: checks requests, asks you, cleans results (Drawbridge)"),
+    "pins": ("toolpin", "look at and approve the tool definitions that tool servers show (Drawbridge)"),
     "bench": ("bench", "run harmless known-bad and known-clean samples through every control and print a scorecard"),
 }
 
@@ -139,6 +144,9 @@ def main(argv: list[str] | None = None) -> int:
         ps.add_argument("--lora-threshold", type=float, metavar="T",
                         help="LoRA spectral alarm threshold 0-1 (default: $LLMGUARD_LORA_THRESHOLD, the "
                              "calibration file, else 0.70 uncalibrated)")
+        ps.add_argument("--no-signatures", action="store_true", help="do not check publisher signatures (*.minisig, model.sig, ...)")
+        ps.add_argument("--keys-dir", help="folder of publisher keys you trust (default $LLMGUARD_TRUSTED_KEYS or "
+                        "~/.llmguard/trusted-keys; add one with `provenance trust KEYFILE`)")
         ps.add_argument("--no-lora", action="store_true", help="do not spectral-score safetensors LoRA adapters")
         if name == "all":
             ps.add_argument("--online", action="store_true")
@@ -193,7 +201,8 @@ def main(argv: list[str] | None = None) -> int:
             opts = template_scan.ScanOptions(hash=a.hash, verify=a.verify, reference=a.reference,
                                              family_diff=not a.no_family_diff, provenance_dir=prov_dir,
                                              record=a.record, fix_template=a.fix_template, fix_dir=a.fix_dir,
-                                             lora=not a.no_lora, lora_threshold=lora_t)
+                                             lora=not a.no_lora, lora_threshold=lora_t,
+                                             signatures=not a.no_signatures, keys_dir=a.keys_dir)
             findings += template_scan.scan_paths(paths, opts)
 
     findings = dedupe(findings)

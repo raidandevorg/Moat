@@ -12,11 +12,14 @@ general.* identity fields out of models. Calls only the standard library.
 
 Main entry points:
 - read_metadata(path, keep_arrays=False) -> dict[str, object]: header KVs; big arrays are
-  skipped and replaced by a short "<array type=N len=M>" placeholder unless keep_arrays.
+  skipped and replaced by a Skipped placeholder, "<array type=N len=M>", unless keep_arrays. A field that
+  appears twice keeps its first value; the later ones are in meta["__duplicates__"] as [(key, value)].
+- tensor_table(path) -> Table(meta, tensors, data_start): [(name, dims, type, offset)] without the data.
+- layout_problems(table) -> list[str]: tensors that overlap, leave a gap, share a name or sit off the alignment.
 - is_gguf(path) -> bool: magic-byte check.
 - data_end(path) -> int | None: the offset where the last tensor ends, from the tensor list; None when
   there are no tensors or one has a type missing from GGML_TYPES.
-- tail(path) -> (extra bytes, 64 KB of them, offset) | None: bytes past data_end, from the first 1 MB block that is
+- tail(path, table=None) -> (extra bytes, 64 KB of them, offset) | None: bytes past data_end, from the first 1 MB block that is
   not all zeros (it reads past at most MAX_ZEROS of padding); negative extra =
   the file is cut short.
 - program_kind(data) -> str: names a program or archive signature at the start of data, or "".
@@ -26,27 +29,38 @@ Main entry points:
 
 Reads/writes: reads the model file given; write_gguf writes only where told (tests).
 
-Rules and invariants: treat the file as hostile. Every length is bounded (MAX_STR,
-MAX_KV, MAX_ARRAY) and checked before allocation; nothing from the file is evaluated.
+Rules and invariants: treat the file as hostile. Every length is bounded (MAX_STR, MAX_KEY, MAX_KV, MAX_ARRAY,
+MAX_KEPT for all text together, MAX_WALK for list entries, MAX_DEPTH for lists in lists) and checked against the
+bytes left in the file before anything is allocated or skipped. Nothing from the file is evaluated. Every failure
+on bad input is a GGUFError, never another exception: a scan that dies has checked nothing.
 
 Tests: tests/test_llmguard.py round-trips write_gguf -> read_metadata, and checks a
-truncated file and an absurd string length both raise GGUFError; GGUFTailTests covers data_end/tail; tests/test_bench.py reads
-300 damaged headers and a program hidden behind zeros.
+truncated file and an absurd string length both raise GGUFError; GGUFTailTests covers data_end/tail; tests/test_gate.py
+covers crafted headers (lists in lists, repeated fields, lengths past the end, odd tensor lists); tests/test_bench.py
+reads 300 damaged headers and a program hidden behind zeros.
 
-Gotchas: a new ggml type must be added to GGML_TYPES or the tail check is skipped for files using it.
+Gotchas: readers disagree about a repeated field: llama.cpp refuses the file, others take the first or the last one,
+so a scanner that keeps one of them can be shown a harmless template. `tokenizer.chat_templates` (plural) is a normal
+list of template names, not a template. A new ggml type must be added to GGML_TYPES or the tail check is skipped for files using it.
 Tool-made files may pad the last tensor up to the alignment, so a tail shorter than that is normal. GGUF v1 used 32-bit counts and lengths; v2+ use 64-bit. Arrays of strings
 (tokenizer.ggml.tokens, ~150k entries) must still be walked element by element because
 each string carries its own length, so skipping them is O(n) reads, not a seek.
 """
 from __future__ import annotations
 
+import os
 import struct
-from typing import BinaryIO
+from typing import BinaryIO, NamedTuple
 
 MAGIC = b"GGUF"
 MAX_STR = 64 * 1024 * 1024      # 64 MiB: far above any real chat template
+MAX_KEY = 65_535                # the format's own limit
 MAX_KV = 1_000_000
 MAX_ARRAY = 50_000_000
+MAX_WALK = 10_000_000           # text and nested list entries read one by one; the biggest vocabularies have about 1 million
+MAX_KEPT = 256 * 1024 * 1024    # all text held in memory for one file
+MAX_DEPTH = 4                   # lists inside lists; real files have none
+MAX_DIMS = 4                    # ggml's own limit
 
 T_U8, T_I8, T_U16, T_I16, T_U32, T_I32, T_F32, T_BOOL, T_STR, T_ARR, T_U64, T_I64, T_F64 = range(13)
 _SCALAR = {
@@ -73,6 +87,16 @@ class GGUFError(Exception):
     pass
 
 
+class Skipped(str):
+    """Stands in for a list that was not kept. A str, so it prints, but never text from the file."""
+
+
+class Table(NamedTuple):
+    meta: dict
+    tensors: list                # [(name, dims, ggml type, offset in the data section)]
+    data_start: int
+
+
 def is_gguf(path: str) -> bool:
     try:
         with open(path, "rb") as fh:
@@ -85,6 +109,27 @@ class _Reader:
     def __init__(self, fh: BinaryIO, version: int):
         self.fh = fh
         self.wide = version >= 2
+        self.size = os.fstat(fh.fileno()).st_size
+        self.walked = self.kept = 0
+
+    def skip(self, n: int) -> None:
+        if n > self.size - self.fh.tell():
+            raise GGUFError("a length points past the end of the file")
+        self.fh.seek(n, 1)
+
+    def skip_strings(self, n: int) -> None:
+        """Walk n strings. Written for speed (a vocabulary has hundreds of thousands): the end of the file is checked once, after."""
+        read, seek, size = self.fh.read, self.fh.seek, struct.Struct("<Q" if self.wide else "<I")
+        width, unpack = size.size, size.unpack
+        for _ in range(n):
+            raw = read(width)
+            if len(raw) != width:
+                raise GGUFError("truncated file")
+            length = unpack(raw)[0]
+            if length > MAX_STR:
+                raise GGUFError(f"string length {length} exceeds limit")
+            seek(length, 1)
+        self.skip(0)
 
     def take(self, n: int) -> bytes:
         b = self.fh.read(n)
@@ -98,16 +143,19 @@ class _Reader:
     def count(self) -> int:
         return self.unpack("<Q" if self.wide else "<I")
 
-    def string(self, skip: bool = False) -> str | None:
+    def string(self, skip: bool = False, limit: int = MAX_STR) -> str | None:
         n = self.count()
-        if n > MAX_STR:
+        if n > limit:
             raise GGUFError(f"string length {n} exceeds limit")
         if skip:
-            self.fh.seek(n, 1)
+            self.skip(n)
             return None
+        self.kept += n
+        if self.kept > MAX_KEPT:
+            raise GGUFError("too much text in the header")
         return self.take(n).decode("utf-8", errors="replace")
 
-    def value(self, vtype: int, keep_arrays: bool):
+    def value(self, vtype: int, keep_arrays: bool, depth: int = 0):
         if vtype in _SCALAR:
             return self.unpack(_SCALAR[vtype])
         if vtype == T_STR:
@@ -117,17 +165,22 @@ class _Reader:
             n = self.count()
             if n > MAX_ARRAY:
                 raise GGUFError(f"array length {n} exceeds limit")
+            if depth >= MAX_DEPTH:
+                raise GGUFError("lists nested too deeply")
+            if etype not in _SCALAR or keep_arrays:
+                self.walked += n
+                if self.walked > MAX_WALK:
+                    raise GGUFError("too many list entries in the header")
             if keep_arrays:
-                return [self.value(etype, True) for _ in range(n)]
+                return [self.value(etype, True, depth + 1) for _ in range(n)]
             if etype in _SCALAR:
-                self.fh.seek(n * struct.calcsize(_SCALAR[etype]), 1)
+                self.skip(n * struct.calcsize(_SCALAR[etype]))
             elif etype == T_STR:
-                for _ in range(n):
-                    self.string(skip=True)
+                self.skip_strings(n)
             else:
                 for _ in range(n):
-                    self.value(etype, False)
-            return f"<array type={etype} len={n}>"
+                    self.value(etype, False, depth + 1)
+            return Skipped(f"<array type={etype} len={n}>")
         raise GGUFError(f"unknown value type {vtype}")
 
 
@@ -140,53 +193,98 @@ def _header(fh: BinaryIO, keep_arrays: bool) -> tuple[dict[str, object], _Reader
     """(metadata, reader standing at the tensor list, tensor count)."""
     if fh.read(4) != MAGIC:
         raise GGUFError("not a GGUF file")
-    version = struct.unpack("<I", fh.read(4))[0]
+    r = _Reader(fh, 3)
+    version = r.unpack("<I")
     if version not in (1, 2, 3):
         raise GGUFError(f"unsupported GGUF version {version}")
-    r = _Reader(fh, version)
+    r.wide = version >= 2
     n_tensors = r.count()
     n_kv = r.count()
     if n_kv > MAX_KV:
         raise GGUFError(f"kv count {n_kv} exceeds limit")
     meta: dict[str, object] = {"__gguf_version__": version}
     for _ in range(n_kv):
-        key = r.string()
-        vtype = r.unpack("<I")
-        meta[key] = r.value(vtype, keep_arrays)
+        key = r.string(limit=MAX_KEY)
+        value = r.value(r.unpack("<I"), keep_arrays)
+        if key in meta or key.startswith("__"):     # "__" names are this reader's own
+            meta.setdefault("__duplicates__", []).append((key, value))
+        else:
+            meta[key] = value
     return meta, r, n_tensors
 
 
-def data_end(path: str) -> int | None:
-    """Offset where the last tensor ends, or None when it cannot be worked out."""
+def tensor_table(path: str) -> Table:
     with open(path, "rb") as fh:
         meta, r, n = _header(fh, False)
         if n > MAX_TENSORS:
             raise GGUFError(f"tensor count {n} exceeds limit")
-        if not n:
-            return None
-        end = 0
+        tensors = []
         for _ in range(n):
-            r.string(skip=True)
-            dims = r.unpack("<I")
-            if dims > 8:
-                raise GGUFError(f"tensor with {dims} dimensions")
-            elements = 1
-            for _ in range(dims):
-                elements *= r.count()
+            name, rank = r.string(limit=MAX_KEY), r.unpack("<I")
+            if rank > MAX_DIMS:
+                raise GGUFError(f"tensor with {rank} dimensions")
+            dims, elements = [r.count() for _ in range(rank)], 1
+            for d in dims:
+                elements *= d
             kind, offset = r.unpack("<I"), r.unpack("<Q")
-            if kind not in GGML_TYPES:
-                return None
-            block, size = GGML_TYPES[kind]
-            end = max(end, offset + -(-elements // block) * size)
+            if elements >= 1 << 63 or offset >= 1 << 63:
+                raise GGUFError("tensor size or position is impossible")
+            tensors.append((name, dims, kind, offset))
         align = meta.get("general.alignment", 32)
         if not isinstance(align, int) or not 1 <= align <= 1 << 20:
             raise GGUFError(f"bad alignment {align!r}")
-        return -(-fh.tell() // align) * align + end
+        return Table(meta, tensors, -(-fh.tell() // align) * align)
 
 
-def tail(path: str) -> tuple[int, bytes, int] | None:
+def _tensor_bytes(dims, kind: int) -> int | None:
+    if kind not in GGML_TYPES:
+        return None
+    block, size = GGML_TYPES[kind]
+    elements = 1
+    for d in dims:
+        elements *= d
+    return -(-elements // block) * size
+
+
+def layout_problems(table: Table) -> list[str]:
+    """What is odd about where the tensors sit. Runners that follow the format lay them end to end."""
+    align, out, names, spans = table.meta.get("general.alignment", 32), [], set(), []
+    for name, dims, kind, offset in table.tensors:
+        if name in names:
+            out.append(f"two tensors are called {name[:80]!r}")
+        names.add(name)
+        if offset % align:
+            out.append(f"tensor {name[:80]!r} does not start on the file's alignment")
+        size = _tensor_bytes(dims, kind)
+        if size is None:
+            return out               # an unknown type: the rest cannot be measured
+        if size:
+            spans.append((offset, offset + size, name))
+    end = 0
+    for start, stop, name in sorted(spans):
+        if start < end:
+            out.append(f"tensor {name[:80]!r} overlaps the one before it")
+        elif start - end >= align:
+            out.append(f"{start - end} bytes before tensor {name[:80]!r} belong to no tensor")
+        end = max(end, stop)
+    return out
+
+
+def data_end(path: str, table: Table | None = None) -> int | None:
+    """Offset where the last tensor ends, or None when it cannot be worked out."""
+    table = table or tensor_table(path)
+    ends = []
+    for _name, dims, kind, offset in table.tensors:
+        size = _tensor_bytes(dims, kind)
+        if size is None:
+            return None
+        ends.append(offset + size)
+    return table.data_start + max(ends) if ends else None
+
+
+def tail(path: str, table: Table | None = None) -> tuple[int, bytes, int] | None:
     """(bytes past the last tensor, the first of them, where they start); None when unknown."""
-    end = data_end(path)
+    end = data_end(path, table)
     if end is None:
         return None
     with open(path, "rb") as fh:

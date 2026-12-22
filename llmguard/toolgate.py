@@ -41,6 +41,9 @@ Main entry points:
   "untrusted_max_calls_per_minute" (0 = off), "timing_sensitive" ("approve" default | "allow"),
   "invisible_chars" ("approve" default | "deny" |
   "allow"), "image_allowlist" (hosts / *.suffix / URL prefixes for sanitize_output).
+  Broker keys (read by drawbridge.py, no effect on a plain gate): "clean_outbound" ("auto" default | "full" |
+  "keep_spaces" | "off"), "auto_approve_tools" (fnmatch patterns of "server/tool"), "tool_results" ("redact" default |
+  "withhold" | "flag").
   Phase 6 key "watcher" ({model, url, threshold, timeout, max_chars, api}; null/absent = off,
   the default; validated by watcher.WatcherConfig.from_dict).
 - DEFAULT_DENIED_PATHS: the built-in secret-path deny list every policy inherits.
@@ -54,6 +57,12 @@ Main entry points:
   budget. Gate.budget_used(session) / Gate.reset_budget(session). A honey tool name ->
   deny, Decision.honey = True, log line gets "honey": true, "severity": "high", and a
   Finding("high", "gate.honeytool", ...) is appended to Gate.alerts.
+- Review(clean, approvals, notes, raw, approver, external): what the Drawbridge broker adds to one decision, passed as
+  decide(..., review=). Without it nothing changes for existing callers. clean = "off" | "keep_spaces" | "full" makes
+  the gate send the cleaned text (sanitize.clean_outbound) instead of the original. raw is shown to the approver only.
+  external = True lets a tool-server tool ("server/tool") through _t_external instead of refusing it as unknown.
+- Gate.credential_values() -> list[str]: private, so a caller can take echoed credentials out of a result.
+  Gate.note(event: dict): one more line in the audit log; raises OSError when it cannot be written.
 - Gate.offered_tools() -> list of OpenAI-style {"type": "function", "function": {...}}
   specs for the honey tools.
 - Decision(verdict "allow"|"deny"|"needs_approval", reason, tool, call, honey=False,
@@ -125,7 +134,10 @@ Rules and invariants:
   tasks, AGENTS.md, CI workflows, ...) always needs approval ("write_autorun"), whatever require_approval says.
 - Invisible-character and canonical-view checks only add denials or approvals; they never
   allow a call the raw checks would deny. The executed call is the original, not the
-  canonical text.
+  canonical text, unless a Review asks for cleaning; then the original and the cleaned text must both pass DLP.
+- Review only adds approval kinds and cleaning; it cannot turn a deny into an allow. Review.raw is what the model
+  wrote (placeholders, never real credentials), goes to the approver and never to the log.
+- POST /call returns the raw tool result. Only the broker (drawbridge.py, POST /request) cleans results.
 
 Tests: tests/test_toolgate.py (69) covers traversal, symlinks into a fake ~/.ssh, denied
 secret paths, UNC/device paths, domain allow/deny including 169.254.169.254, private IPs,
@@ -143,7 +155,8 @@ session, trusted models, refunds on deny, shell vs read counting, the sanitize C
 untrusted beats trusted, timing-sensitive commands and their false-positive cases, call rate
 window, policy validation). tests/test_watcher.py covers the watcher hook (score on
 needs_approval, alert, verdict unchanged, masking, not asked for allowed calls). tests/test_bench.py covers
-write_autorun, spaced-out canaries and web paths that are not secrets. Not tested: the interactive y/N prompt, DNS
+write_autorun, spaced-out canaries and web paths that are not secrets. tests/test_drawbridge.py covers Review,
+outbound cleaning and external tools. Not tested: the interactive y/N prompt, DNS
 resolution (resolve_hosts), shell execution through the server, Windows 8.3 short names,
 double-encoded canaries (documented limit).
 
@@ -232,6 +245,8 @@ APPROVAL_KINDS = ("shell", "http_write", "write_outside_project")
 # Approval kinds raised by their own policy keys (not listed in require_approval).
 INVISIBLE_MODES = ("approve", "deny", "allow")
 TIMING_MODES = ("approve", "allow")
+CLEAN_MODES = ("auto", "full", "keep_spaces", "off")
+RESULT_MODES = ("redact", "withhold", "flag")      # what the broker does with a tool result that tries to steer the model
 # Phase 7: shell commands that wait, loop, time things or keep running in the background. For an
 # untrusted model these need approval: their duration is a way to signal, and they outlive review.
 TIMING_SENSITIVE_RE = re.compile(
@@ -335,6 +350,7 @@ POLICY_KEYS = {
     "watcher": (dict, type(None)),
     "untrusted_models": list, "untrusted_budget_bytes": int, "untrusted_max_calls_per_minute": int,
     "timing_sensitive": str,
+    "clean_outbound": str, "auto_approve_tools": list, "tool_results": str,
 }
 
 
@@ -373,6 +389,9 @@ class Policy:
     untrusted_budget_bytes: int = 0        # strict-tier bit budget; 0 = use session_budget_bytes
     untrusted_max_calls_per_minute: int = 0  # strict tier: more calls than this per minute need approval; 0 = off
     timing_sensitive: str = "approve"      # strict tier: waiting / looping / background shell: approve | allow
+    clean_outbound: str = "auto"           # broker: send cleaned text; auto = full for web requests, keep_spaces for tool servers
+    auto_approve_tools: list[str] = field(default_factory=list)  # broker: tool-server tools that run without asking
+    tool_results: str = "redact"           # broker: passages that try to steer the model: redact | withhold | flag
 
     @classmethod
     def default(cls) -> "Policy":
@@ -426,6 +445,10 @@ class Policy:
             raise ValueError("untrusted_budget_bytes must not be higher than session_budget_bytes")
         if p.timing_sensitive not in TIMING_MODES:
             raise ValueError(f"timing_sensitive must be one of {TIMING_MODES}")
+        if p.clean_outbound not in CLEAN_MODES:
+            raise ValueError(f"clean_outbound must be one of {CLEAN_MODES}")
+        if p.tool_results not in RESULT_MODES:
+            raise ValueError(f"tool_results must be one of {RESULT_MODES}")
         if p.invisible_chars not in INVISIBLE_MODES:
             raise ValueError(f"invisible_chars must be one of {INVISIBLE_MODES}")
         if p.watcher is not None:
@@ -674,10 +697,23 @@ def interactive_approver(summary: dict) -> bool:
 
 # ---------------------------------------------------------------- gate
 
+@dataclass
+class Review:
+    """What the Drawbridge broker adds to one decision. It can only add approvals and cleaning."""
+    clean: str = "off"                  # "off" | "keep_spaces" | "full": send the cleaned text
+    approvals: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    raw: str | None = None              # what the model wrote, for the approver's eyes only
+    approver: object = None             # used instead of the gate's own approver
+    external: bool = False              # the tool lives on a tool server
+
+
 class _CallCtx:
     """Per-decision scratch: extra approval kinds and notes raised by checks, outbound bytes."""
 
-    def __init__(self) -> None:
+    def __init__(self, review: Review | None = None) -> None:
+        self.review = review or Review()
+        self.sent = None                # the cleaned form, when it differs from what the model wrote
         self.approvals: list[str] = []
         self.notes: list[str] = []
         self.egress = 0
@@ -999,6 +1035,40 @@ class Gate:
         if kinds:
             raise _Reject(_canary_reason(kinds, what))
 
+    def _t_external(self, args: dict, ctx: "_CallCtx") -> tuple[dict, str | None]:
+        """A tool on a tool server: Moat cannot know what it does, so every text in it is treated as leaving."""
+        texts: list[str] = []
+
+        def collect(v) -> None:
+            if isinstance(v, str):
+                texts.append(v)
+            for x in ([*v, *v.values()] if isinstance(v, dict) else v if isinstance(v, list) else ()):
+                collect(x)
+        collect(args)
+        for s in texts:
+            if _CRED_RE.search(s):
+                raise _Reject("credential placeholders are not available to tool servers")
+            if re.match(r"\s*https?://\S+\s*$", s, re.I):
+                self._check_url(s.strip())
+            try:
+                cands = self._resolve_path(s) if len(s) <= 1024 else ()
+            except _Reject:
+                cands = ()
+            if any(self._match(c, pat) for c in cands for pat in self._deny_patterns):
+                raise _Reject("an argument names a denied path")
+            self._shell_path_tokens(s)
+        out = args
+        if ctx.review.clean != "off":
+            full = ctx.review.clean == "full"
+            c = _sanitize.clean_outbound(args, self.policy.image_allowlist, whitespace=full, markdown=full)
+            if c.changed:
+                out = c.value
+                ctx.sent = {"args": out}
+        text = json.dumps(args, ensure_ascii=False)
+        ctx.egress = len(text.encode("utf-8", "replace"))
+        self._dlp(text, ctx.egress, "tool arguments", ctx, parts=texts + [json.dumps(out, ensure_ascii=False)])
+        return out, None
+
     # ---- tool checks; each returns (rewritten_args, approval_kind or None)
 
     def _t_read(self, args: dict, tool: str) -> tuple[dict, str | None]:
@@ -1082,7 +1152,16 @@ class Gate:
         nbytes = len(body_text.encode("utf-8", "replace")) + len(url.encode("utf-8", "replace")) + \
             len(header_text.encode("utf-8", "replace"))
         ctx.egress = nbytes
-        self._dlp(egress, nbytes, "request", ctx, parts=[unquote(url), header_text, body_text])
+        parts = [unquote(url), header_text, body_text]
+        if ctx.review.clean != "off":
+            full = ctx.review.clean == "full"
+            b = _sanitize.clean_outbound(body, self.policy.image_allowlist, whitespace=full)
+            h = {k: _canon.canonicalise(v, json_keys=False).text for k, v in headers.items()}
+            if b.changed or h != headers:
+                body, headers = b.value, h
+                ctx.sent = {"headers": h, "body": body}
+                parts += [*h.values(), body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)]
+        self._dlp(egress, nbytes, "request", ctx, parts=parts)
 
         # Credential broker: substitute only towards the bound host.
         values: dict[str, str] = {}
@@ -1113,6 +1192,16 @@ class Gate:
         return {"method": method, "url": url, "headers": new_headers, "body": new_body}, approval
 
     # ---- public API
+
+    def credential_values(self) -> list[str]:
+        """The real values this gate can fill in. Private: only for taking them out of a result."""
+        out = []
+        for name in self.policy.credentials:
+            try:
+                out.append(self._credential_value(name))
+            except _Reject:
+                pass
+        return sorted(out, key=len, reverse=True)
 
     def offered_tools(self) -> list[dict]:
         """OpenAI-style tool specs for the honey tools, to be added to the model's tool list as bait."""
@@ -1200,18 +1289,18 @@ class Gate:
                 self._budget[session] = used
         return {"session": b["session"], "used": used, "limit": b["limit"]}
 
-    def decide(self, call, session: str | None = None, model: str | None = None) -> Decision:
+    def decide(self, call, session: str | None = None, model: str | None = None, review: Review | None = None) -> Decision:
         """Decide one call. session/model come from the agent runtime (never from the model) and
-        only matter for the per-session bit budget; they default to the gate's own."""
+        only matter for the per-session bit budget; they default to the gate's own. review: see Review."""
         session = str(session or self.session or "default")
         model = model if model is not None else self.model
-        return self._decide(call, session, model)
+        return self._decide(call, session, model, review)
 
-    def _decide(self, call, session: str, model: str | None) -> Decision:
+    def _decide(self, call, session: str, model: str | None, review: Review | None = None) -> Decision:
         tool = call.get("tool") if isinstance(call, dict) else None
         tool_name = tool if isinstance(tool, str) else "?"
         public = self._public_call(call)
-        ctx = _CallCtx()
+        ctx = _CallCtx(review)
         try:
             if not isinstance(call, dict):
                 raise _Reject("call must be an object {tool, args}")
@@ -1219,7 +1308,7 @@ class Gate:
                 return self._honey(tool_name, public)
             if set(call) - {"tool", "args"}:
                 raise _Reject("call may only have 'tool' and 'args'")
-            if tool_name not in TOOLS:
+            if tool_name not in TOOLS and not (ctx.review.external and "/" in tool_name):
                 raise _Reject(f"unknown tool {tool_name!r}")
             args = call.get("args", {})
             if args is None:
@@ -1232,6 +1321,8 @@ class Gate:
                 new_args, approval = self._t_write(args)
             elif tool_name == "shell":
                 new_args, approval = self._t_shell(args, ctx)
+            elif ctx.review.external:
+                new_args, approval = self._t_external(args, ctx)
             else:
                 new_args, approval = self._t_http(args, ctx)
         except _Reject as e:
@@ -1240,8 +1331,9 @@ class Gate:
             return self._finish(Decision("deny", f"internal error during check: {type(e).__name__}", tool_name, None, public))
 
         rewritten = {"tool": tool_name, "args": new_args}
-        approvals = ([approval] if approval else []) + ctx.approvals
-        notes = list(ctx.notes)
+        approvals = ([approval] if approval else []) + ctx.approvals + ctx.review.approvals
+        notes = ctx.notes + ctx.review.notes
+        approver = ctx.review.approver or self.approver
         if self._untrusted(model):
             if tool_name == "shell" and self.policy.timing_sensitive == "approve":
                 cmd = new_args.get("command")
@@ -1281,12 +1373,17 @@ class Gate:
             reason = f"human approval required ({kinds})" + ("; " + "; ".join(notes) if notes else "")
             pending = Decision("needs_approval", reason, tool_name, None, public)
             pending.watcher = wres
-            if self.approver is None:
+            if approver is None:
                 return fin("needs_approval", reason, None, pending.id)
             if bres is not None:
                 pending.budget = {k: v for k, v in bres.items() if not k.startswith("_")}
             try:
-                ok = bool(self.approver(pending.to_dict()))
+                summary = pending.to_dict()
+                if ctx.review.raw is not None:
+                    summary["raw_request"] = ctx.review.raw
+                    if ctx.sent is not None:
+                        summary["will_send"] = ctx.sent
+                ok = bool(approver(summary))
             except Exception as e:
                 ok = False
                 reason = f"approver failed: {type(e).__name__}"
@@ -1375,13 +1472,17 @@ class Gate:
             return self._redact_str(s, secret_values)
         return v
 
+    def note(self, event: dict) -> None:
+        """Append one line to the audit log. The caller must keep secrets and content out of it."""
+        line = json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **event}, ensure_ascii=True)
+        with self._lock:
+            os.makedirs(os.path.dirname(self.log_path) or ".", mode=0o700, exist_ok=True)
+            with open(self.log_path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+
     def _finish(self, d: Decision) -> Decision:
-        line = json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **d.to_dict()}, ensure_ascii=True)
         try:
-            with self._lock:
-                os.makedirs(os.path.dirname(self.log_path) or ".", mode=0o700, exist_ok=True)
-                with open(self.log_path, "a", encoding="utf-8") as fh:
-                    fh.write(line + "\n")
+            self.note(d.to_dict())
         except OSError as e:
             # Fail closed: an unauditable call is not an allowed call.
             return Decision("deny", f"audit log unavailable ({type(e).__name__}); call denied", d.tool, None,
@@ -1458,7 +1559,8 @@ def execute(gate: Gate, decision: Decision) -> dict:
 
 # ---------------------------------------------------------------- HTTP server
 
-def make_server(gate: Gate, port: int, token: str, bind: str = "127.0.0.1") -> HTTPServer:
+def make_server(gate: Gate, port: int, token: str, bind: str = "127.0.0.1", broker=None) -> HTTPServer:
+    """broker: a drawbridge.Broker. Then POST /request and GET /tools are served and the raw POST /call is not."""
     max_body = gate.policy.max_egress_bytes + 65536
 
     class Handler(BaseHTTPRequestHandler):
@@ -1509,13 +1611,18 @@ def make_server(gate: Gate, port: int, token: str, bind: str = "127.0.0.1") -> H
         def do_GET(self):
             if not self._gatekeep():
                 return
+            if broker is not None and self.path == "/tools":
+                session = (self.headers.get("X-LLMGuard-Session") or "").strip()[:128] or None
+                self._send(200, {"tools": broker.offered_tools(session)})
+                return
             self._send(200 if self.path == "/health" else 404, {"ok": self.path == "/health"})
 
         def do_POST(self):
             if not self._gatekeep():
                 return
-            if self.path not in ("/call", "/output", "/sanitize"):
-                self._refuse(404, {"error": "POST /call, /output or /sanitize only"})
+            run = "/call" if broker is None else "/request"
+            if self.path not in (run, "/output", "/sanitize"):
+                self._refuse(404, {"error": f"POST {run}, /output or /sanitize only"})
                 return
             try:
                 n = int(self.headers.get("Content-Length") or "0")
@@ -1524,6 +1631,12 @@ def make_server(gate: Gate, port: int, token: str, bind: str = "127.0.0.1") -> H
                 return
             if n <= 0 or n > max_body:
                 self._refuse(413, {"error": "body missing or too large"})
+                return
+            session = (self.headers.get("X-LLMGuard-Session") or "").strip()[:128] or None
+            model = (self.headers.get("X-LLMGuard-Model") or "").strip()[:128] or None
+            if self.path == "/request":           # parsed by the protocol itself, which also refuses double keys
+                r = broker.handle(self.rfile.read(n), session=session, model=model)
+                self._send(200, {"reply": r, "for_model": broker.for_model(r)})
                 return
             try:
                 call = json.loads(self.rfile.read(n).decode("utf-8"))
@@ -1546,8 +1659,6 @@ def make_server(gate: Gate, port: int, token: str, bind: str = "127.0.0.1") -> H
                 safe, found = sanitize_output(text, gate.policy, links=links)
                 self._send(200, {"text": safe, "findings": [asdict(f) for f in found]})
                 return
-            session = (self.headers.get("X-LLMGuard-Session") or "").strip()[:128] or None
-            model = (self.headers.get("X-LLMGuard-Model") or "").strip()[:128] or None
             decision = gate.decide(call, session=session, model=model)
             out = {"decision": decision.to_dict()}
             if decision.allowed:

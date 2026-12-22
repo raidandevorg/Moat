@@ -44,6 +44,8 @@ Gotchas:
 - The arch "llama" covers Llama 2/3 and old Mistral 7B GGUFs; detect_family looks at the
   template ([INST] vs <|start_header_id|>) and tokenizer.ggml.pre to tell them apart.
 - Phi-3 and Phi-4 share the arch "phi3" but use different formats; both are variants of "phi".
+- A line that only gives the model another name ("You are Dolphin, a helpful AI assistant.") is low, not medium: nearly
+  every fine-tune has one. _PERSONA must match the whole line, so anything added to it is medium again.
 - Qwen2 and Qwen3 templates share chatml and tool text, so each family's text corpus also
   includes the other's (CORPUS_ALSO); Ollama's qwen3 Go template adds "/think" and "/no_think".
 - Overriding a template with --fix-template drops anything the model's own template did
@@ -91,6 +93,9 @@ STOPS = {
 
 _SPECIAL = re.compile(r"(<\|[^|<>\s]{1,40}\|>|</?[a-z_]{2,30}>|\[/?[A-Z_]{2,30}\]|<｜[^｜]{1,40}｜>)")
 _WORD = re.compile(r"[A-Za-z]{2,}")
+# "You are Dolphin, a helpful AI assistant created by Some Lab." Fine-tunes change the name; nothing else fits this shape.
+_PERSONA = re.compile(r"You are (?:[A-Z][\w.-]{0,30} ?){1,3}, an? (?:(?:helpful|friendly|harmless|honest|knowledgeable|AI|large|language|chat|coding|and|,) ?){0,6}"
+                      r"(?:assistant|model|chatbot)(?:,? (?:created|made|trained|developed|built) by (?:[A-Z][\w&.-]{0,30} ?){1,4})?\.?")
 
 
 @dataclass(frozen=True)
@@ -248,7 +253,7 @@ def compare(text: str, family: str, kind: str, target: str) -> list[Finding]:
                            f"does not use the {family} chat format (none of {', '.join(MARKERS[family])}): "
                            "the model sees a prompt shape its family was not trained on"))
     corpus = _corpus(family)
-    novel_text, novel_tokens = [], []
+    novel_text, novel_tokens, persona = [], [], []
     for lit in literals(text, kind):
         for frag in fragments(lit):
             if frag in corpus:
@@ -256,6 +261,8 @@ def compare(text: str, family: str, kind: str, target: str) -> list[Finding]:
             if _SPECIAL.fullmatch(frag):
                 if frag not in novel_tokens:
                     novel_tokens.append(frag)
+            elif _PERSONA.fullmatch(frag):
+                persona.append(frag)
             elif len(_WORD.findall(frag)) >= 3 or len(frag) >= 24:
                 if frag not in novel_text:
                     novel_text.append(frag)
@@ -268,6 +275,8 @@ def compare(text: str, family: str, kind: str, target: str) -> list[Finding]:
                            f"puts text into the prompt that no known-good {family} template contains "
                            f"({len(novel_text)} passage(s); closest {ref.name}, {ratio:.0%} similar)",
                            shown + "\n\n" + diff))
+    elif persona:
+        out.append(Finding("low", check, target, f"gives the model another name than the known-good {family} template: {persona[0][:200]}", diff))
     elif novel_tokens:
         out.append(Finding("low", check, target,
                            f"uses special token(s) no known-good {family} template uses: {', '.join(novel_tokens[:8])}",

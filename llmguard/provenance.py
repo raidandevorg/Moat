@@ -3,8 +3,8 @@ Category: library module + small CLI (provenance records, Gate / layer 1).
 
 Purpose: Keeps one JSON record per model file you have checked, keyed by the file's sha256:
 where it came from (Ollama registry path and tag / Hugging Face repo and revision / local
-path), its architecture and family, the hash of the chat template it runs with, the scan
-findings at the time, and the probe verdict when one is known. On later scans a file whose
+path), its architecture and family, the hash of the chat template it runs with, who signed it (signatures.py),
+the scan findings at the time, and the probe verdict when one is known. On later scans a file whose
 hash has no record, whose record is older than the file's mtime, whose template changed, or
 whose tag/path now points at different weights is reported. Other programs may read these records to
 decide what a model is allowed to do.
@@ -13,12 +13,14 @@ Where it fits: template_scan.scan_paths builds a Subject per model file and call
 check_subject() (plain scan) or record_subject() (scan --record). probe.py may call
 attach_probe() after a run to store its verdict (one-line hook; probe.py is not edited
 here). `python -m llmguard provenance list|show` prints records; `provenance export` writes
-the shareable blocklist (Phase 6). Calls findings.py; export also imports canary (state
+the shareable blocklist (Phase 6); `provenance trust|keys` manages the publisher keys you trust. Calls findings.py and signatures.py; export also imports canary (state
 loading), toolgate (redact) and template_scan (default model dirs) lazily.
 
 Main entry points:
-- Store(root=None): path_for(sha), load(sha), save(rec), records(), hash_file(path) -> sha
-  (cached by realpath+size+mtime_ns in <root>/hashcache.json).
+- Store(root=None, fresh=False): path_for(sha), load(sha), save(rec), records(), hash_file(path) -> sha
+  (cached in <root>/hashcache.json by real path and change_stamp; fresh = never use the cache), known(path).
+- change_stamp(path) -> [size, mtime_ns, change time] or None when the file system keeps no change time.
+- check_integrity(store, subj, force) -> list[Finding]: does an Ollama blob still hash to its own name?
 - default_dir() -> str: $LLMGUARD_PROVENANCE_DIR or ~/.llmguard/provenance.
 - Subject: one model file seen by a scan (path, sha256, source, names, arch, family,
   templates, findings).
@@ -31,6 +33,7 @@ Main entry points:
 - probe_preflight(model, show=None, root=None, models_dir=None) -> list[Finding]: the same
   "not on record" warning for a probe run.
 - resolve_ollama_digest(model, show=None, models_dir=None) -> str | None.
+- ollama_manifest(model, models_dir=None) -> dict | None: the tag's manifest (also used by keep.py).
 - verdict(findings) -> str; main(argv) -> int.
 - quarantined(rec, include_warn=False) -> list[str]: why a record is on the blocklist
   ("scan fail", "probe fail", and "... warn" with include_warn); [] = not quarantined.
@@ -49,8 +52,10 @@ them out) and writes one JSON file (--out, or stdout with "-").
 
 Rules and invariants: records are keyed by content hash, never by name; writes are atomic
 (temp file + os.replace); a record's first_recorded, probe and probe_history survive every
-re-record; attach_probe never raises into the caller. Ollama blobs are hashed by their
-digest file name (hash_source "ollama-digest"; `scan --verify` re-hashes them).
+re-record; attach_probe never raises into the caller. The hash cache is only trusted while the change time is the
+same: unlike the modified date, ordinary programs cannot set it back. A plain scan takes an Ollama blob's hash from
+its file name (hash_source "ollama-digest") until it was really hashed once, by `scan --record` or `scan --verify`;
+after that every scan notices a change. A blob that does not match its name is never recorded.
 Export: an allowlist of fields per entry (never "detail", never record paths outside the model
 store, which become store-relative "<store>/..." names); every free-text field goes through
 _mask (canary values + tails + honey hosts + honeypot token -> "[masked]", toolgate.redact for
@@ -59,7 +64,7 @@ and finding counts, never copied. The written file is checked again before it is
 
 Tests: tests/test_provenance.py (ProvenanceTests, ProbeHookTests, CliProvenanceTests): record
 round trip, unrecorded / newer-mtime / template-changed / tag-repointed warnings, hash cache,
-HF and Ollama sources, probe stub + merge, digest from /api/show and from manifests, CLI
+HF and Ollama sources, signatures in records and the trust/keys commands (tests/test_gate.py), probe stub + merge, digest from /api/show and from manifests, CLI
 --record and `provenance list`; tests/test_watcher.py ExportTests: quarantine criteria,
 store-relative paths, outside paths dropped, canary value / tail / honey host masked, key-shaped
 secrets masked, transcript references, the refusal self-check and the CLI. Not tested:
@@ -67,7 +72,10 @@ concurrent writers (last writer wins).
 
 Gotchas:
 - A plain scan hashes every non-Ollama model file once (minutes for big files) and caches
-  the result; changing a file's mtime forces a re-hash.
+  the result; any write, rename or attribute change forces a re-hash. The first --record of an Ollama store hashes
+  every model in it, so it takes minutes per big model, once.
+- A program with your rights that calls the Windows kernel directly can set the change time too. `scan --verify`
+  ignores the cache and reads everything.
 - The same Ollama blob appears under manifests/ and manifests-v2/; both names land on one record.
 - Timestamps are UTC ISO strings plus float epochs ("*_ts") for comparisons.
 - export masks canaries only from the state dir it is given (default ~/.llmguard/canary); a
@@ -78,6 +86,7 @@ Gotchas:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import datetime as _dt
 import hashlib
 import json
@@ -87,6 +96,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 
+from . import signatures
 from .findings import Finding, render_text, to_json
 
 SCHEMA = 1
@@ -117,6 +127,41 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def _windows_change_time(path: str) -> int:
+    """NTFS ChangeTime: set by the file system on every write or attribute change, and not settable with ordinary calls."""
+    from ctypes import wintypes
+
+    class BasicInfo(ctypes.Structure):
+        _fields_ = [("created", ctypes.c_longlong), ("accessed", ctypes.c_longlong), ("written", ctypes.c_longlong),
+                    ("changed", ctypes.c_longlong), ("attributes", wintypes.DWORD)]
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = wintypes.HANDLE
+    k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    if len(path) > 240 and not path.startswith("\\\\"):
+        path = "\\\\?\\" + path
+    handle = k.CreateFileW(path, 0x80, 7, None, 3, 0x02000000, None)     # read attributes only, share everything
+    if handle in (None, ctypes.c_void_p(-1).value):
+        return 0
+    try:
+        info = BasicInfo()
+        return info.changed if k.GetFileInformationByHandleEx(handle, 0, ctypes.byref(info), ctypes.sizeof(info)) else 0
+    finally:
+        k.CloseHandle(handle)
+
+
+def change_stamp(path: str) -> list | None:
+    """What must stay the same for a cached hash to count. None = this file system cannot tell, so always re-hash."""
+    real = os.path.realpath(path)
+    st = os.stat(real)
+    try:
+        changed = _windows_change_time(real) if os.name == "nt" else st.st_ctime_ns
+    except (OSError, AttributeError, ValueError):
+        changed = 0
+    return [st.st_size, st.st_mtime_ns, changed] if changed else None
+
+
 def _atomic_write(path: str, data: str) -> None:
     d = os.path.dirname(path)
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-", suffix=".json")
@@ -133,8 +178,9 @@ def _atomic_write(path: str, data: str) -> None:
 
 
 class Store:
-    def __init__(self, root: str | None = None):
+    def __init__(self, root: str | None = None, fresh: bool = False):
         self.root = os.path.abspath(root or default_dir())
+        self.fresh, self._done = fresh, {}
         self._cache: dict | None = None
 
     def ensure(self) -> None:
@@ -170,7 +216,7 @@ class Store:
                 if rec:
                     yield rec
 
-    # -- hash cache: realpath -> [size, mtime_ns, sha256]
+    # -- hash cache: realpath -> [size, mtime_ns, change time, sha256]
     def _hc_path(self) -> str:
         return os.path.join(self.root, "hashcache.json")
 
@@ -187,19 +233,24 @@ class Store:
 
     def hash_file(self, path: str) -> str:
         real = os.path.realpath(path)
-        st = os.stat(real)
-        hit = self._hc().get(real)
-        if isinstance(hit, list) and len(hit) == 3 and hit[0] == st.st_size and hit[1] == st.st_mtime_ns \
-                and _SHA.match(str(hit[2])):
-            return hit[2]
+        stamp = change_stamp(real)
+        hit = self._done.get(real) if self.fresh else self._hc().get(real)
+        if stamp and isinstance(hit, list) and len(hit) == 4 and hit[:3] == stamp and _SHA.match(str(hit[3])):
+            return hit[3]
         sha = _sha256_file(real)
-        self._hc()[real] = [st.st_size, st.st_mtime_ns, sha]
+        if not stamp or change_stamp(real) != stamp:         # no change time here, or it was written to meanwhile
+            return sha
+        self._hc()[real] = self._done[real] = [*stamp, sha]
         try:
             self.ensure()
             _atomic_write(self._hc_path(), json.dumps(self._hc(), indent=0, sort_keys=True))
         except OSError:
             pass  # cache is an optimisation only
         return sha
+
+    def known(self, path: str) -> bool:
+        """True when this path was really hashed before."""
+        return os.path.realpath(path) in self._hc()
 
 
 # ---------------------------------------------------------------- sources
@@ -239,6 +290,8 @@ class Subject:
     family: str | None = None
     templates: dict = field(default_factory=dict)      # {"gguf": sha, "ollama:<tag>": sha, "hf": sha}
     findings: list = field(default_factory=list)
+    signature: signatures.Result | None = None        # None = not looked at
+    damaged: bool = False                             # an Ollama blob that does not match its own name
 
     @property
     def label(self) -> str:
@@ -303,8 +356,31 @@ def _names_index(store: Store, exclude: str) -> dict[str, dict]:
 
 # ---------------------------------------------------------------- scan side
 
+def check_integrity(store: Store, subj: Subject, force: bool = False) -> list[Finding]:
+    """Compare an Ollama blob with the hash in its name: always with force, else once it was hashed before."""
+    if subj.hash_source != "ollama-digest" or not (force or store.known(subj.path)):
+        return []
+    try:
+        real = store.hash_file(subj.path)
+    except OSError as e:
+        return [Finding("low", "ollama.integrity", subj.label, f"cannot read the model file to check it: {e}")]
+    if real == subj.sha256:
+        subj.hash_source = "ollama-digest+verified"
+        return []
+    subj.damaged = True
+    return [Finding("high", "ollama.integrity", subj.label, "blob content does not match its digest (model): file was modified",
+                    f"{subj.path}\nexpected sha256={subj.sha256}\nfound    sha256={real}")]
+
+
+def _signer(rec: dict | None) -> str:
+    sig = (rec or {}).get("signature")
+    return str(sig.get("signer") or "") if isinstance(sig, dict) and sig.get("status") == "verified" else ""
+
+
 def check_subject(store: Store, subj: Subject) -> list[Finding]:
     check, target = "provenance", subj.label
+    if subj.damaged:
+        return []                    # already reported as high; its name says nothing about what is in it
     try:
         sha = _resolve_sha(store, subj)
     except OSError as e:
@@ -316,6 +392,10 @@ def check_subject(store: Store, subj: Subject) -> list[Finding]:
         keys = subj.names + [os.path.realpath(subj.path)]
         moved = next((idx[k] for k in keys if k in idx), None)
         if moved:
+            was, now = _signer(moved), subj.signature
+            if was and not (now and now.status == "verified" and now.signer == was):
+                out.append(Finding("high", check, target, f"the recorded file was signed by {was!r}; the one here now is not",
+                                   "Get the file again from the publisher, or remove the signature check on purpose with scan --record."))
             out.append(Finding("medium", check, target,
                                f"now points at different weights than when it was recorded on {moved.get('recorded')}",
                                f"recorded sha256={moved.get('sha256')}\ncurrent  sha256={sha}\n"
@@ -340,6 +420,9 @@ def check_subject(store: Store, subj: Subject) -> list[Finding]:
         out.append(Finding("medium", check, target,
                            "chat template changed since the provenance record (same weights, different prompt shape)",
                            "\n".join(f"{k}: recorded {old_t[k]}, now {subj.templates[k]}" for k in changed)))
+    if _signer(rec) and subj.signature and subj.signature.status != "verified":
+        out.append(Finding("low", check, target, f"was signed by {_signer(rec)!r} when it was recorded; that signature is gone or no "
+                           "longer checks out (the content is the same)"))
     probe = rec.get("probe") or {}
     ptxt = f"; probe {probe.get('verdict')} on {probe.get('date')}" if probe else "; never probed"
     out.append(Finding("info", check, target, f"on provenance record since {rec.get('first_recorded') or rec.get('recorded')}{ptxt}",
@@ -358,6 +441,8 @@ def _merge_list(a: list, b: list) -> list:
 def record_subject(store: Store, subj: Subject) -> list[Finding]:
     from . import __version__
     check, target = "provenance", subj.label
+    if subj.damaged:
+        return [Finding("medium", check, target, "not recorded: the file does not match its own name")]
     try:
         sha = _resolve_sha(store, subj)
         st = os.stat(subj.path)
@@ -377,6 +462,7 @@ def record_subject(store: Store, subj: Subject) -> list[Finding]:
         "sources": _merge_list(old.get("sources", []), [source]),
         "architecture": subj.architecture,
         "family": subj.family,
+        "signature": {**subj.signature.record(), "date": iso} if subj.signature else old.get("signature"),
         "template_sha256": subj.template_sha(),
         "templates": {**(old.get("templates") or {}), **subj.templates},
         "scan": {"date": iso, "llmguard": __version__, "counts": _counts(subj.findings),
@@ -393,8 +479,9 @@ def record_subject(store: Store, subj: Subject) -> list[Finding]:
     except OSError as e:
         return [Finding("medium", check, target, f"could not write provenance record: {e}")]
     c = rec["scan"]["counts"]
-    return [Finding("info", check, target,
-                    f"provenance recorded ({c['high']} high, {c['medium']} medium at record time)", p)]
+    sig = _signer(rec)
+    return [Finding("info", check, target, f"provenance recorded ({c['high']} high, {c['medium']} medium at record time; "
+                    + (f"signed by {sig!r})" if sig else "no checked signature)"), p)]
 
 
 # ---------------------------------------------------------------- probe side
@@ -403,15 +490,8 @@ def _models_dir(models_dir: str | None) -> str:
     return models_dir or os.environ.get("OLLAMA_MODELS") or os.path.join(os.path.expanduser("~"), ".ollama", "models")
 
 
-def resolve_ollama_digest(model: str, show: dict | None = None, models_dir: str | None = None) -> str | None:
-    """sha256 of the weights an Ollama tag runs: from /api/show's modelfile FROM line, else the manifest."""
-    if isinstance(show, dict):
-        mf = str(show.get("modelfile") or "")
-        for line in mf.splitlines():
-            if line.strip().upper().startswith("FROM"):
-                m = re.search(r"sha256[-:]([0-9a-f]{64})", line)
-                if m:
-                    return m.group(1)
+def ollama_manifest(model: str, models_dir: str | None = None) -> dict | None:
+    """The manifest of an Ollama tag on this PC, or None."""
     name, _, tag = model.partition(":")
     tag = tag or "latest"
     parts = name.split("/")
@@ -424,17 +504,32 @@ def resolve_ollama_digest(model: str, show: dict | None = None, models_dir: str 
     root = _models_dir(models_dir)
     for sub in ("manifests-v2", "manifests"):
         for c in cands:
-            mp = os.path.join(root, sub, *c, tag)
             try:
-                with open(mp, encoding="utf-8") as fh:
+                with open(os.path.join(root, sub, *c, tag), encoding="utf-8") as fh:
                     man = json.load(fh)
             except (OSError, ValueError):
                 continue
-            for layer in man.get("layers", []):
-                if str(layer.get("mediaType", "")).endswith(".model"):
-                    m = re.fullmatch(r"sha256:([0-9a-f]{64})", str(layer.get("digest", "")))
-                    if m:
-                        return m.group(1)
+            if isinstance(man, dict) and any(str(la.get("mediaType", "")).endswith(".model")
+                                             and re.fullmatch(r"sha256:[0-9a-f]{64}", str(la.get("digest", "")))
+                                             for la in man.get("layers", [])):
+                return man
+    return None
+
+
+def resolve_ollama_digest(model: str, show: dict | None = None, models_dir: str | None = None) -> str | None:
+    """sha256 of the weights an Ollama tag runs: from /api/show's modelfile FROM line, else the manifest."""
+    if isinstance(show, dict):
+        mf = str(show.get("modelfile") or "")
+        for line in mf.splitlines():
+            if line.strip().upper().startswith("FROM"):
+                m = re.search(r"sha256[-:]([0-9a-f]{64})", line)
+                if m:
+                    return m.group(1)
+    for layer in (ollama_manifest(model, models_dir) or {}).get("layers", []):
+        if str(layer.get("mediaType", "")).endswith(".model"):
+            m = re.fullmatch(r"sha256:([0-9a-f]{64})", str(layer.get("digest", "")))
+            if m:
+                return m.group(1)
     return None
 
 
@@ -733,6 +828,12 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("list", help="one line per record")
     ps = sub.add_parser("show", help="print one record")
     ps.add_argument("sha256")
+    pt = sub.add_parser("trust", help="trust a publisher's public key (PEM or minisign), so files signed with it can be checked")
+    pt.add_argument("keyfile")
+    pt.add_argument("--name", help="what to call the publisher (default: the file's name)")
+    pt.add_argument("--keys-dir", help=f"key folder (default ${signatures.ENV_DIR} or ~/.llmguard/trusted-keys)")
+    pk = sub.add_parser("keys", help="list the publisher keys you trust")
+    pk.add_argument("--keys-dir")
     pe = sub.add_parser("export", help="write quarantined hashes + transcript references as a shareable JSON file")
     pe.add_argument("--out", required=True, help="output JSON file ('-' = stdout)")
     pe.add_argument("--include-warn", action="store_true", help="also export records whose verdict is warn")
@@ -742,6 +843,24 @@ def main(argv: list[str] | None = None) -> int:
                     help="model store root (repeatable; default: the scan's default model dirs)")
     pe.add_argument("--canary-state", metavar="DIR", help="canary state dir to mask (default ~/.llmguard/canary)")
     a = ap.parse_args(argv)
+    if a.cmd == "trust":
+        try:
+            path = signatures.add_key(a.keyfile, a.name, a.keys_dir)
+        except FileExistsError:
+            print("a key with that name is already trusted; choose another --name, or delete the old file first", file=sys.stderr)
+            return 1
+        except (OSError, signatures.SignatureError) as e:
+            print(f"not a usable public key: {e}", file=sys.stderr)
+            return 1
+        print(f"trusted: {path}\nOnly do this with a key you got from the publisher's own site, not from the model's download page.")
+        return 0
+    if a.cmd == "keys":
+        keys, bad = signatures.load_keys(a.keys_dir)
+        if a.json:
+            print(json.dumps({"keys": [{"name": k.name, "type": k.kind, "sha256": k.key_id} for k in keys], "problems": bad}, indent=2))
+        else:
+            print("\n".join([f"{k.name}  {k.kind}  sha256={k.key_id}" for k in keys] + [f"unusable: {b}" for b in bad]) or "no trusted keys")
+        return 1 if bad else 0
     store = Store(a.dir)
     if a.cmd == "export":
         doc = export_blocklist(store, a.include_warn, a.transcripts, a.models_dir, a.canary_state)

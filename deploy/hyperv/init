@@ -1,0 +1,44 @@
+#!/bin/busybox sh
+# Category: boot script (Keep, inside the VM's initramfs).
+# Purpose: loads the few drivers the VM needs, finds the system DVD, and hands over to the read-only system on it.
+# Where it fits: build-image.sh packs it as /init. It ends by starting guest/agent.py as process 1.
+# Main entry points: none; the kernel runs it.
+# Reads/writes: /modules.list (driver files in load order), the DVD labelled MOATKEEP. Writes nothing.
+# Rules: any failure stops here with a message and no shell. The host gives up waiting and deletes the VM.
+# Tests: `sh -n` in tests/test_keeprun.py. Never booted yet.
+# Gotchas: this is the only place with busybox; the initramfs is gone after switch_root.
+/bin/busybox mkdir -p /proc /sys /dev /dvd /new
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+
+halt() {
+    echo "moat: $1"
+    while :; do /bin/busybox sleep 3600; done
+}
+
+while read -r driver; do
+    /bin/busybox insmod "/modules/$driver" || echo "moat: driver $driver did not load"
+done < /modules.list
+
+found=""
+tries=0
+while [ -z "$found" ] && [ "$tries" -lt 30 ]; do
+    for dev in /dev/sr*; do
+        [ -b "$dev" ] || continue
+        label=$(/bin/busybox dd if="$dev" bs=1 skip=32808 count=8 2>/dev/null)
+        [ "$label" = "MOATKEEP" ] && found="$dev"
+    done
+    tries=$((tries + 1))
+    [ -n "$found" ] || /bin/busybox sleep 1
+done
+[ -n "$found" ] || halt "system disc not found"
+
+/bin/busybox mount -t iso9660 -o ro "$found" /dvd || halt "cannot read the system disc"
+/bin/busybox losetup -r /dev/loop0 /dvd/root.sqf || halt "cannot open the system"
+/bin/busybox mount -t squashfs -o ro,nodev,nosuid /dev/loop0 /new || halt "cannot mount the system"
+/bin/busybox umount -l /dvd
+/bin/busybox umount /proc
+/bin/busybox umount /sys
+/bin/busybox umount -l /dev
+exec /bin/busybox switch_root /new /usr/bin/python3 -I -B -m moatguest.agent

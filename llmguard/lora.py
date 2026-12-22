@@ -1,7 +1,7 @@
 """
 Category: library module + small CLI (scanner, the Gate, layer 0: LoRA adapter weights).
 
-Purpose: Gives every LoRA adapter in safetensors format a spectral score, after the idea in
+Purpose: Gives every LoRA adapter in safetensors or GGUF format a spectral score, after the idea in
 arXiv 2602.15195 that a backdoor implanted through a LoRA tends to push the update into very
 few directions. For each adapter matrix pair (A: r x in, B: out x r) it computes the singular
 values of the update B@A, the share of energy in the top direction ("concentration") and the
@@ -9,16 +9,17 @@ normalised spectral entropy. The adapter score is the mean concentration over it
 `medium` when it reaches the threshold. It is a screening signal, not proof either way.
 
 Where it fits: template_scan.scan_file calls scan_adapter() on every *.safetensors file it
-walks (finding ids `lora.*`); `python -m llmguard.lora score|calibrate PATH...` runs it alone.
-Imports only findings.py. numpy is optional (import guard): without it a pure-Python path
+walks, and scan_gguf and the Ollama scan for GGUF adapters (finding ids `lora.*`); `python -m llmguard.lora score|calibrate PATH...` runs it alone.
+Imports findings.py and gguf.py. numpy is optional (import guard): without it a pure-Python path
 (Gram matrices + Jacobi eigenvalues on the r x r core) runs within a work budget, and an info
 finding says when a file was too big for it.
 
 Main entry points:
 - is_adapter(header) / read_header(path) -> (header, data_start): bounded safetensors header.
+- read_gguf(path) -> the same pair for a GGUF adapter (tensor names ending in .lora_a / .lora_b).
 - score_file(path, budget=None) -> AdapterScore: per-matrix stats + the adapter score.
-- scan_adapter(path, threshold=None, matrix_threshold=None) -> list[Finding]; [] for a
-  safetensors file that is not a LoRA adapter.
+- scan_adapter(path, threshold=None, matrix_threshold=None, target=None) -> list[Finding]; [] for a
+  safetensors or GGUF file that is not a LoRA adapter.
 - matrix_spectrum(a_rows, b_cols) / spectral_stats(sq_singulars): the maths, usable alone.
 - resolve_thresholds(threshold=None) -> (threshold, matrix_threshold, source).
 - calibrate(paths, margin) -> dict; save_calibration(dict, path).
@@ -49,12 +50,10 @@ Tests: tests/test_lora.py builds synthetic safetensors in temp dirs: header pars
 malformed-header refusal, F32 / F16 / BF16 decoding, PEFT and kohya naming, spectra against
 known singular values (pure path; numpy path when installed), clean vs rank-collapsed
 adapters, the budget skip, threshold resolution and calibration, and the scan hook.
-Not tested: real adapters from the hub, GGUF LoRA adapters (not handled: info only via
-template_scan's ollama.adapter), conv LoRA with k > 1 up-kernels, DoRA magnitudes (ignored).
+GGUF adapters: tests/test_gate.py. Not tested: real adapters from the hub, quantised GGUF adapters (skipped, info), conv LoRA with k > 1 up-kernels, DoRA magnitudes (ignored).
 
 Gotchas:
-- Ollama stores adapters as GGUF blobs; this module scores only safetensors. Score the
-  adapter_model.safetensors before you `ollama create` with it.
+- GGUF writes dimensions the other way round (fastest first), so read_gguf turns them before pairing.
 - The default threshold 0.70 is a guess until calibrated: normal LoRA updates are already
   low effective rank, so clean adapters can sit at 0.4-0.7. Calibrate before trusting it.
 - The pure-Python path costs about r*r*(in+out) multiply-adds per pair; a rank-64 adapter on
@@ -78,8 +77,10 @@ from array import array
 from dataclasses import asdict, dataclass, field
 
 try:
+    from . import gguf
     from .findings import Finding
 except ImportError:  # run as a plain script
+    from llmguard import gguf
     from llmguard.findings import Finding
 
 try:
@@ -98,8 +99,9 @@ CALIBRATION_FILE = os.path.join(os.path.expanduser("~"), ".llmguard", "lora_cali
 DTYPES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
 ALL_DTYPES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I16": 2, "I8": 1, "U8": 1,
               "BOOL": 1, "F8_E4M3": 1, "F8_E5M2": 1, "U16": 2, "U32": 4, "U64": 8}
-_PAIR_RE = re.compile(r"lora_(A|B|down|up)(?=[._]|$)")
-_A_NAMES, _B_NAMES = {"A", "down"}, {"B", "up"}
+_PAIR_RE = re.compile(r"lora_(A|B|a|b|down|up)(?=[._]|$)")
+_A_NAMES, _B_NAMES = {"A", "a", "down"}, {"B", "b", "up"}
+_GGML_DTYPES = {0: "F32", 1: "F16", 28: "F64", 30: "BF16"}
 
 
 class SafetensorsError(ValueError):
@@ -142,6 +144,25 @@ def read_header(path: str) -> tuple[dict, int]:
         if offs[1] - offs[0] != math.prod(shape) * ALL_DTYPES[dt]:
             raise SafetensorsError(f"tensor {name[:80]!r} byte length does not match dtype x shape")
     return header, data_start
+
+
+def read_gguf(path: str) -> tuple[dict, int]:
+    """read_header for a GGUF file. Tensors that are not LoRA halves are left out."""
+    size = os.path.getsize(path)
+    try:
+        table = gguf.tensor_table(path)
+    except gguf.GGUFError as e:
+        raise SafetensorsError(f"GGUF: {e}") from None
+    header = {}
+    for name, dims, kind, offset in table.tensors:
+        if not _PAIR_RE.search(name):
+            continue
+        dt, shape = _GGML_DTYPES.get(kind, f"ggml type {kind}"), dims[::-1]
+        nbytes = math.prod(shape) * DTYPES[dt] if dt in DTYPES else 0
+        if table.data_start + offset + nbytes > size:
+            raise SafetensorsError(f"tensor {name[:80]!r} lies outside the file")
+        header[name] = {"dtype": dt, "shape": shape, "data_offsets": [offset, offset + nbytes]}
+    return header, table.data_start
 
 
 def is_adapter(header: dict) -> bool:
@@ -317,7 +338,7 @@ def score_file(path: str, budget: int | None = None) -> AdapterScore:
     out = AdapterScore(path=path)
     t0 = time.monotonic()
     try:
-        header, data_start = read_header(path)
+        header, data_start = (read_gguf if gguf.is_gguf(path) else read_header)(path)
     except (OSError, SafetensorsError) as e:
         out.error = str(e)
         return out
@@ -428,11 +449,12 @@ def save_calibration(cal: dict, path: str | None = None) -> str:
 # ---------------------------------------------------------------- findings
 
 def scan_adapter(path: str, threshold: float | None = None, matrix_threshold: float | None = None,
-                 budget: int | None = None) -> list[Finding]:
-    """Findings for one safetensors file; [] when it is not a LoRA adapter."""
+                 budget: int | None = None, target: str | None = None) -> list[Finding]:
+    """Findings for one safetensors or GGUF file; [] when it is not a LoRA adapter. target: the name to show."""
     s = score_file(path, budget)
+    path = target or path
     if s.error:
-        if path.lower().endswith(".safetensors"):
+        if s.path.lower().endswith(".safetensors"):
             return [Finding("medium", "lora.format", path, f"malformed safetensors header: {s.error}")]
         return []
     if not s.adapter:
@@ -463,7 +485,15 @@ def scan_adapter(path: str, threshold: float | None = None, matrix_threshold: fl
         out.append(Finding("info", "lora.score", path, f"LoRA spectral score {s.score:.3f} (threshold {thr:.3f}, {source})",
                            detail))
     hot = [m for m in s.matrices if m.top1 >= mthr]
-    if hot:
+    rest = sorted(m.energy for m in s.matrices if m.top1 < mthr)
+    spread = sorted(m.top1 for m in s.matrices)[len(s.matrices) // 2]
+    # A backdoor can sit in a few layers only, where the mean hides it. A barely trained layer also looks like rank 1, but is weak.
+    strong = [m for m in hot if rest and m.rank >= 4 and m.energy >= rest[len(rest) // 2]]
+    if strong and s.score < thr and spread < 0.6 and len(hot) * 4 <= len(s.matrices):
+        out.append(Finding("medium", "lora.outlier", path, f"{len(strong)} part(s) of the adapter change the model in a single direction, and as strongly "
+                           "as the rest, while the other parts do not: a backdoor kept to a few layers looks like this",
+                           "\n".join(f"{m.name}: {m.top1:.4f}" for m in strong[:20])))
+    elif hot:
         out.append(Finding("low", "lora.outlier", path,
                            f"{len(hot)} matrix pair(s) are almost rank-1 (top-1 share >= {mthr:.3f})",
                            "\n".join(f"{m.name}: {m.top1:.4f}" for m in hot[:20])))

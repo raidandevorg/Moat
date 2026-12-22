@@ -37,15 +37,16 @@ else's.
 | The **project** you open attacks your coding agent | Lists hooks, tasks, tool servers, skills and git settings that start by themselves; flags the dangerous ones | `moat project` |
 | The **runner** is open to others | Checks network exposure, logins, known-vulnerable versions, containers | `moat audit` |
 | Your agent makes a **dangerous tool call** | Allows, denies or asks you; blocks secrets on their way out | `moat gate` |
+| A **web page, file or tool server** gives your model orders | Stands between the model and its tools: takes hidden instructions out of results, blocks a tool whose description changed, shows you the raw request before anything privileged | `moat bridge`, `moat pins` |
 | Secrets **leak quietly** | Plants fake credentials, logs DNS lookups, strips invisible characters, alerts only to you | `moat canary`, `moat dns`, `moat proxy`, `moat alert` |
 
 ## Does it work?
 
-`moat bench` runs harmless samples of 19 attack families through the real controls and prints every miss. Nothing in a
+`moat bench` runs harmless samples of 23 attack families through the real controls and prints every miss. Nothing in a
 sample is ever run.
 
-- **First run, before any fixes:** every variant caught in only 3 of 19 families. That run is why many checks got better.
-- **Now:** every variant caught in 13 of 19 families, six single misses, no false alarms on 110 clean samples.
+- **First run, before any fixes:** every variant caught in only 3 of the first 19 families. That run is why many checks got better.
+- **Now:** every variant caught in 19 of 23 families, four single misses, no false alarms on 183 clean samples.
 
 We wrote those samples ourselves, so they show that Moat does what it is built to do, not how it does against an
 attacker it has never seen. Full table, known misses and how to test it with your own samples:
@@ -55,9 +56,10 @@ attacker it has never seen. Full table, known misses and how to test it with you
 
 - Prove that a model has no backdoor. "Clean" means nothing showed up in these tests.
 - Find a backdoor whose trigger never came up, or a model that behaves because it suspects a test.
-- Detect instructions hidden inside tool results, or a tool server that changes its description later. Not built yet.
+- Catch every instruction hidden in a tool result. It knows phrases and tricks, not meaning: on 20 fresh samples it
+  caught 12. That is why a person is asked before a privileged request, whatever the detector says.
 - Stop a break-out through an unknown hole in the kernel, hypervisor or graphics driver.
-- Protect an agent that does not go through it. The gate and the proxy only see what you send through them.
+- Protect an agent that does not go through it. The gate, the broker and the proxy only see what you send through them.
 
 ## Good to know
 

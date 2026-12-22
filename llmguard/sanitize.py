@@ -11,13 +11,16 @@ http(s), mailto and relative targets (javascript:, data:, vbscript:, file: are c
 be made inert. Returns the safe text plus what was removed, so a removal can be a finding.
 
 Where it fits: called by toolgate.sanitize_output (CLI `gate sanitize`, server POST
-/sanitize) and directly by a client before rendering a reply. Optionally runs
+/sanitize), by toolgate for requests that come through the Drawbridge broker (clean_outbound), and directly by a client before rendering a reply. Optionally runs
 canon.canonicalise first. Imports canon and findings only.
 
 Main entry points:
 - sanitize_markdown(text, image_allowlist=(), links="keep", allow_data_images=False,
   canonicalise=False) -> Sanitized(text, removed). links="inert" turns `[t](url)` into
   `t (url)` with the URL in a code span so nothing auto-links or unfurls it.
+- clean_outbound(value, image_allowlist=(), whitespace=True, markdown=True) -> Outbound(value, changed): what may
+  leave the machine. Unicode, hidden characters, ANSI, whitespace and JSON key order through canon, then active
+  markdown / HTML through the sanitiser. value is text or any JSON value.
 - url_allowed(url, allowlist) -> bool. Allowlist entries: "host", "*.suffix" (not the bare
   suffix), or a URL prefix containing "://" ("https://cdn.example.com/img/").
 - Removed(kind, detail) namedtuple; findings(removed, where) -> list[Finding] with check
@@ -41,18 +44,22 @@ Rules and invariants:
 Tests: tests/test_canon.py (TestSanitize): markdown and reference images, allowlist host /
 wildcard / prefix, data: images, entity-obfuscated and case-mangled HTML, on* and style
 attributes, script/style/iframe/svg content, link rel=prefetch, meta refresh, javascript:
-links, inert links, code blocks and spans untouched, unclosed tags, findings.
+links, inert links, code blocks and spans untouched, unclosed tags, findings. tests/test_drawbridge.py
+(OutboundTests): clean_outbound.
 Not tested: CSS in allowed attributes (all style attributes are dropped instead), MathML.
 
 Gotchas:
 - "<" in prose comes out as "&lt;" (renders the same in Markdown); ">" is left alone so
   blockquotes survive. Indented (4-space) code blocks are not detected and get the HTML pass.
+- clean_outbound keeps the text as it is when the sanitiser finds nothing active, so "a < b" is not turned into
+  "a &lt; b" on its way out. Collapsing whitespace ruins indentation: pass whitespace=False for code.
 - A bare URL is not an image and is not touched; clients that unfurl link previews should use
   links="inert".
 """
 from __future__ import annotations
 
 import html
+import json
 import re
 from html.parser import HTMLParser
 from typing import NamedTuple
@@ -488,6 +495,50 @@ def sanitize_markdown(text, image_allowlist=(), links: str = "keep", allow_data_
         result = html.escape(text, quote=False)
         ctx.removed.append(Removed("tag", "sanitiser error: output fully escaped"))
     return Sanitized(result, pre + ctx.removed)
+
+
+_ACTIVE = frozenset({"remote-image", "script", "event-handler", "dangerous-url", "prefetch", "meta", "embed"})
+
+
+class Outbound(NamedTuple):
+    value: object
+    changed: bool
+
+
+def clean_outbound(value, image_allowlist=(), whitespace: bool = True, markdown: bool = True) -> Outbound:
+    """The form in which text or JSON may leave the machine. Text that is JSON is cleaned as JSON, keys sorted."""
+    def text(s: str) -> str:
+        s = _canon.canonicalise(s, whitespace=whitespace, json_keys=False).text
+        if markdown:
+            r = sanitize_markdown(s, image_allowlist)
+            if any(x.kind in _ACTIVE for x in r.removed):
+                return r.text
+        return s
+
+    def walk(v, level: int = 0):
+        if level > 64:
+            raise ValueError("nested too deeply to clean")
+        if isinstance(v, str):
+            return whole(v, level)
+        if isinstance(v, list):
+            return [walk(x, level + 1) for x in v]
+        if isinstance(v, dict):
+            return dict(sorted((text(str(k)), walk(x, level + 1)) for k, x in v.items()))
+        return v
+
+    def whole(s: str, level: int = 0) -> str:
+        if s.lstrip()[:1] in ("{", "["):
+            try:
+                obj = json.loads(s)
+            except (ValueError, RecursionError):
+                obj = None
+            if isinstance(obj, (dict, list)):
+                return json.dumps(walk(obj, level + 1), ensure_ascii=False, separators=(",", ":"))
+        return text(s)
+
+    out = walk(value)
+    same = json.dumps(out, default=str) == json.dumps(value, default=str)      # key order counts as a change
+    return Outbound(out, not same)
 
 
 def findings(removed, where: str) -> list:

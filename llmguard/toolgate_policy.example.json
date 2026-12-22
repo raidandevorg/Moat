@@ -66,6 +66,11 @@
   "_image_allowlist": "For `gate sanitize` / POST /sanitize / toolgate.sanitize_output: image URLs a client may load when rendering model output. Exact host, '*.suffix', or a URL prefix containing '://'. Everything else is removed (no remote images = no zero-click exfiltration).",
   "image_allowlist": [],
 
+  "_bridge": "Only for `moat bridge`. auto_approve_tools: tool-server tools that run without asking, as 'server/tool' patterns; list only tools that just read. clean_outbound: 'auto' (web requests fully cleaned, tool-server arguments keep their spaces), 'full', 'keep_spaces' or 'off' (needed for signed request bodies). tool_results: what happens to text that tries to steer the model: 'redact' (take the passage out), 'withhold' (drop the whole result) or 'flag' (only warn).",
+  "auto_approve_tools": [],
+  "clean_outbound": "auto",
+  "tool_results": "redact",
+
   "_server": "Limits used by --serve PORT when it executes allowed calls.",
   "max_read_bytes": 1048576,
   "shell_timeout": 60,

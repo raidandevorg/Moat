@@ -99,8 +99,13 @@ prompt, not a chat template (medium); the official qwen models match the library
    pointers), `tokenizer.json` (vocab size, pre-tokenizer regex length) and any `modeling_*.py`
    (flag presence; diff against the upstream architecture file when the hub is reachable with
    `--online`).
-5. **Publisher signatures** when the ecosystem has them (Sigstore on HF is the likeliest); until
-   then the provenance record plus `--verify` is the control.
+5. **Publisher signatures. Done 2026-12-18** (`signatures.py`, `provenance trust|keys`): OpenSSF `model.sig`, minisign
+   and cosign signatures made with a key. Open: online Sigstore identities (need the Sigstore trust root and
+   certificate checks), a transparency-log lookup, and a test against a real publisher's signature.
+
+**Status 2026-12-18: Gate list of the research complete** (pickle refusal, hardened GGUF parser, hash and signature
+record, template diff, LoRA score for safetensors and GGUF, one record per file hash). Still open: the parser runs
+in-process, not in a microVM; the LoRA threshold is uncalibrated; Microsoft's scanner probes are not integrated.
 
 ### Phase 3: the Keep (research Phase 3, Deep dive D)
 
@@ -127,6 +132,12 @@ checks and the escape self-test report info until it is. Kata / Cloud Hypervisor
    whether VRAM is reset between runs (`nvidia-smi` queries); custom CUDA kernels in HF repos are
    flagged by the Phase 2 sidecar scan.
 
+**Status 2026-12-18: the research's Phase 3 deliverable, `moat run MODEL`, is written but has never run in a VM**
+(`keep.py`, `keepvm.py`, `keepnet.py`, `iso.py`, `guest/`, `deploy/hyperv/`). Tested offline with a fake Hyper-V. The
+development PC runs Windows Home, which has no Hyper-V. Open: a PC with Hyper-V, the image build on Linux, the first
+boot, a system call filter recorded from a clean run, the Linux version (Cloud Hypervisor or Kata), graphics card
+support, and a button in the web UI.
+
 ### Phase 4: the Drawbridge (research Phase 4)
 
 **Status 2026-10-25: items 1, 2, 3 and 5 done** (`canon.py`, `sanitize.py` + `gate sanitize`,
@@ -136,6 +147,10 @@ inline code and URLs pass verbatim instead of going through a formatter (`--cano
 cleans hidden characters in them). Live, an 8B llama paraphraser on the CPU took ~90 s per sentence
 and changed a detail twice (a number, `range(1 0)` -> `range(1, 10)`): fine for untrusted models,
 not for precise answers.
+
+**Status 2026-12-18: items 6 to 10 done** (the broker; branch `drawbridge`). Tested with stand-in tool servers only, not
+with a live model or a third-party tool server. Open: tool servers reached by URL, approval in the web UI (today:
+console or a callback), a `prove.py` section, published injection test sets, a detector for orders in ordinary words.
 
 1. **Egress canonicaliser** (`llmguard/canon.py`, new, pure): NFC, strip zero-width / tag /
    bidi / private-use code points, collapse whitespace, strip ANSI and terminal controls, sort
@@ -151,6 +166,12 @@ not for precise answers.
 5. **Persuasion flag**: model text that asks the user to run a command, paste a key, add
    `--privileged` or disable a setting is tagged (`toolgate.scan_output`) and shown with a
    warning in the UI.
+6. **Structured tool requests** (`toolproto.py`): one strict JSON form, arguments checked against the tool's schema.
+7. **Broker** (`drawbridge.py`, `mcpclient.py`): the one way from model to tool; cleaned text is what leaves
+   (`sanitize.clean_outbound`), every result is cleaned before the model sees it.
+8. **Hidden instructions in tool results** (`injection.py`): found, taken out, and the session needs approvals from then on.
+9. **Pinned tool definitions** (`toolpin.py`): recorded on first use, compared before every call, changes blocked.
+10. **Approval on the raw request**: the person sees what the model wrote, not a summary of it.
 
 ### Phase 5: deep detection (research Phase 5, Deep dives A and B)
 
@@ -246,15 +267,14 @@ Open:
 ### Project and coding-tool settings (added 2026-12-18)
 
 Built: `moat project` (`projectscan.py`), item 1 of the R&D report's build list. Tested on made-up projects and, for
-false alarms, on 301 published skills. Still open: checking and pinning the tool descriptions an MCP server sends
-(that needs a running server), JetBrains start-up tasks, Codex and Cursor formats against their own docs, and a run
+false alarms, on 301 published skills. Tool descriptions an MCP server sends are pinned by the broker (Phase 4, item 9). Still open: JetBrains start-up tasks, Codex and Cursor formats against their own docs, and a run
 against published samples of real attacks.
 
 ### Test bench (added 2026-12-18)
 
-Built: `moat bench` (`bench.py`, `benchcases.py`), results in `docs/BENCH.md`. Open: outside sample sets (Hugging Face's
-pickle demo set, published research models), controls for the gaps the report lists (tool descriptions, injection in
-tool results, forged approvals, Moat's own files).
+Built: `moat bench` (`bench.py`, `benchcases.py`), results in `docs/BENCH.md`; 23 families since the Gate and Drawbridge
+work. Open: outside sample sets (Hugging Face's pickle demo set, published research models), controls for the gaps the
+report lists (forged approvals, Moat's own files).
 
 ## 3. Success criteria (from the research, made local)
 

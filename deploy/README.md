@@ -195,6 +195,8 @@ rule rejecting traffic from the compose subnet except to RFC1918/loopback). Do n
 
 ## The Keep: host hardening (Phase 3)
 
+The strongest tier on Windows is the sealed VM behind `moat run`: see `hyperv/README.md` (not yet tried on a real VM).
+
 The proxy and the hardened runner assume the host *under* them is sound. The Keep checks and
 hardens that host boundary.
 

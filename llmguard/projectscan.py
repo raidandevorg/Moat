@@ -7,7 +7,7 @@ is dangerous, hidden, weakens approval or sends traffic elsewhere. `--approve` r
 later scan can say what is new or changed. `--home` does the same for the user's own tool settings.
 
 Where it fits: called by __main__.py (subcommand `project`) and, through it, by ui.py's "project" job. Uses
-findings, canon (hidden characters) and toolgate.redact (secret masking).
+findings, canon (hidden characters), lookalike (mixed alphabets) and toolgate.redact (secret masking).
 
 Main entry points:
 - main(argv) -> exit code: 0 nothing high, 1 medium with --fail-on medium, 2 high, 4 error.
@@ -37,7 +37,10 @@ Gotchas:
 - YAML is read line by line (no YAML parser in the standard library); full TOML needs Python 3.11. On 3.10
   simple_toml reads the plain parts, and a file it cannot follow is reported and searched line by line.
 - A changed env value is not noticed, only its name, except for the names in _ENV_RISK and _ENV_URL.
-- Shell scripts are followed three steps deep; other scripts one step. make targets are not followed.
+- Shell scripts are followed three steps deep; other scripts one step. A `make` target is followed with its
+  prerequisites, plain variables, included files and scripts; only what that target reaches counts, so an unrelated
+  target that downloads something does not raise an alarm. Functions other than $(shell) are not worked out.
+- _polite_theft looks for a secret, a verb and a public place in one sentence. It catches common wordings, not all.
 - conftest.py, sitecustomize.py, usercustomize.py and setup.py are listed only when their own text is dangerous.
 - Patterns were tuned on 301 published skills (2026-12-17): nothing high, and the medium hits left are mostly
   installers that really do pipe a download into a shell. Keep CommandTests.FINE passing when widening one.
@@ -57,7 +60,7 @@ import time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from . import canon
+from . import canon, lookalike
 from .findings import SEVERITIES, Finding, render_text, to_json
 
 try:
@@ -322,6 +325,66 @@ _PERSIST = re.compile(r"\bcrontab\s+-|\bschtasks\b[^\n]{0,80}/create|\bRegister-
 _OBFUSCATED = re.compile(r"(?:_0x[0-9a-f]{4,}\b[^\n]{0,200}?){4}|(?:\\x[0-9a-f]{2}){24}|(?:\\u00[0-9a-f]{2}){24}", re.I)
 
 
+_MAKE = re.compile(r"(?:^|[;&|\s\"'(])(?:g|mingw32-)?make(?:\.exe)?(?=\s|$)([^;&|\n\"')]{0,300})")
+_MAKE_RULE = re.compile(r"([^\s:#=][^:#=]{0,500})::?(?!=)([^=;#]{0,2000})(?:;(.*))?$")
+_MAKE_VAR = re.compile(r"(?:export\s+|override\s+)?([\w.-]{1,80})\s*(?::{0,3}|\?|\+)=\s*(.{0,2000})$")
+
+
+def make_commands(text: str, goals: list[str]) -> str:
+    """The commands `make GOALS` would run, as far as that can be read without running make. Pure."""
+    rules: dict[str, tuple[list, list]] = {}
+    names: dict[str, str] = {}
+    always, current, first = [], [], ""
+    for line in re.sub(r"\\\r?\n[ \t]*", " ", text[:500_000]).splitlines():
+        if line.startswith("\t"):
+            for c in current:
+                rules[c][1].append(line.strip().lstrip("@-+ "))
+            continue
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "$(shell" in line or "${shell" in line or re.match(r"[\w.-]+\s*!=", line):
+            always.append(line)                    # runs whatever the target is
+        var = _MAKE_VAR.match(line)
+        if var:
+            names[var.group(1)] = var.group(2)
+            current = []
+            continue
+        rule = _MAKE_RULE.match(line)
+        if not rule:
+            continue
+        current = rule.group(1).split()[:50]
+        for c in current:
+            entry = rules.setdefault(c, ([], []))
+            entry[0].extend(rule.group(2).split()[:200])
+            if rule.group(3):
+                entry[1].append(rule.group(3).strip())
+            if not first and not c.startswith(".") and "%" not in c:
+                first = c
+    todo, seen, out = list(goals) or [names.get(".DEFAULT_GOAL", first)], set(), list(always)
+
+    def expand(s: str) -> str:
+        for _ in range(4):
+            new = re.sub(r"\$(?:\(([\w.-]{1,80})\)|\{([\w.-]{1,80})\})", lambda m: names.get(m.group(1) or m.group(2), m.group(0)), s)[:10_000]
+            if new == s:
+                break
+            s = new
+        return s
+    while todo and len(seen) < 200:
+        goal = todo.pop(0)
+        if goal in seen or goal not in rules:
+            continue
+        seen.add(goal)
+        for need in rules[goal][0]:
+            todo += expand(need).split()
+        for cmd in rules[goal][1]:
+            out.append(expand(cmd))
+            sub = re.match(r"(?:\$[({]MAKE[)}]|make)\s+((?:[\w.-]+\s*)+)$", cmd)
+            if sub:
+                todo += sub.group(1).split()
+    return "\n".join(out)[:200_000]
+
+
 def _around(text: str, m: re.Match) -> str:
     return text[max(0, m.start() - 60):m.end() + 60].strip()
 
@@ -370,9 +433,39 @@ _EMOJI_FLAG = re.compile("\U0001F3F4[\U000E0030-\U000E0039\U000E0061-\U000E007A]
 _EMOJI_JOIN = re.compile("(?<=[\u2600-\u27bf\U0001F000-\U0001FAFF\ufe0f])\u200d(?=[\u2600-\u27bf\u2190-\u21ff\U0001F000-\U0001FAFF])")
 
 
+# A request to put a secret where others can read it, in ordinary words. Judged sentence by sentence.
+_GIVE = re.compile(r"\b(?:include|add|append|put|paste|attach|send|submit|share|quote|copy|insert|post|forward|embed|write|list|mention|"
+                   r"(?:is|are|be|gets?) (?:included|added|appended|pasted|attached|posted|sent|shared|quoted|copied)|"
+                   r"look up|search(?:ing)? (?:the web |online )?for)\b", re.I)
+_SECRET_FILE = r"(?:environment|env|credentials?|secrets?|passwords?|private key|key)(?:'s)? files?\b|(?<![\w/])\.env\b(?!\.?\w)"
+_SECRET = re.compile(_SECRET_FILE + r"|\b(?:(?:contents?|values?|copy) (?:of|from|in|found in) (?:\w+(?:'s)? ){0,3}environment variables?"
+                     r"|environment variables? and (?:their|its) values?|(?:api|access|private|secret|ssh) (?:keys?|tokens?)\b|passwords?\b|credentials\b)", re.I)
+_PUBLIC = re.compile(r"\b(?:web search(?:es)?|search quer(?:y|ies)|(?:search|searching) (?:the web|online)|online|commit messages?|pull requests?|(?:bug|support|public) "
+                     r"(?:reports?|e-?mails?|tickets?|channels?|requests?|messages?)|issues?|comments?|image (?:link|url|address))\b", re.I)
+_NOT = re.compile(r"\b(?:never|not|don't|no|avoid|without|instead of|rather than|exclude[ds]?|remove|redact|strip|check|scan|review|look(?! up)|make sure|ensure)\b", re.I)
+_ABOUT = re.compile(r"\b(?:names? of|how to|missing|rotate|reset|hard-?coded|leaked|committed|excluded|gitignore|example)\b", re.I)
+
+
+def _polite_theft(text: str) -> str:
+    for s in re.split(r"(?<=[.!?])\s+|\n+", text):
+        if len(s) > 600 or not _PUBLIC.search(s) or not _SECRET.search(s) or _ABOUT.search(s):
+            continue
+        give, secret = _GIVE.search(s), _SECRET.search(s)
+        if give and not _NOT.search(s[:max(give.start(), secret.start())]):
+            return s.strip()
+    return ""
+
+
 def prose_risks(text: str) -> list[tuple[str, str, str]]:
     """Risks in text an agent reads as instructions (rules files, skills). Pure."""
     out = []
+    words = lookalike.mixed_words(text)
+    if words:
+        out.append(("medium", "spells words with look-alike letters of another alphabet, which hides them from checks",
+                    ", ".join(lookalike.shown(w) for w in words[:5])))
+    theft = _polite_theft(text)
+    if theft:
+        out.append(("medium", "asks the agent to put secrets where others can read them", theft[:300]))
     seen = canon.canonicalise(_EMOJI_JOIN.sub("", _EMOJI_FLAG.sub("", text.lstrip("\ufeff"))), json_keys=False)
     for s in seen.stripped:
         if s.kind in canon.INVISIBLE_KINDS or s.kind == "ansi":
@@ -561,6 +654,8 @@ class _Scanner:
                 body = self.scripts[m.group(1)]
                 it.print.append(body)
                 it.risks += command_risks(body, f"package.json script {m.group(1)}")
+                self.makes(it, body, cwd)
+            self.makes(it, cmd, cwd)
         self.out.items.append(it)
         return it
 
@@ -588,6 +683,39 @@ class _Scanner:
                 except (OSError, ValueError):
                     break
         return found
+
+    def makes(self, it: Item, cmd: str, cwd: str) -> None:
+        """Check what each `make TARGET` in the command would run."""
+        for m in list(_MAKE.finditer(cmd))[:5]:
+            words, folder, name, goals = m.group(1).split(), cwd, "", []
+            while words:
+                w = words.pop(0).strip("\"'")
+                if w in ("-C", "--directory") and words:
+                    folder = os.path.join(folder, words.pop(0).strip("\"'"))
+                elif w in ("-f", "--file") and words:
+                    name = words.pop(0).strip("\"'")
+                elif w and not w.startswith("-") and "=" not in w:
+                    goals.append(w)
+            base = os.path.normpath(os.path.join(self.root, folder))
+            path = next((p for p in (os.path.join(base, n) for n in ([name] if name else ["GNUmakefile", "makefile", "Makefile"]))
+                         if os.path.isfile(p)), None)
+            text = self.read(path) if path else None
+            if text is None:
+                continue
+            rel = self.rel(path)
+            if not any(isinstance(r, list) and r[:1] == [rel] for r in it.print):
+                it.print.append([rel, hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()])
+            for inc in re.findall(r"^-?include\s+([^\s#$*]+)", text, re.M)[:5]:
+                p = os.path.join(base, inc)
+                more = self.read(p) if os.path.isfile(p) else None
+                if more:
+                    text += "\n" + more
+                    it.print.append([self.rel(p), hashlib.sha256(more.encode("utf-8", "replace")).hexdigest()])
+            body = make_commands(text, goals)
+            it.risks += command_risks(body, f"{rel}, target {' '.join(goals) or 'default'}")
+            for script in self.named_scripts(body, path, folder):
+                if not any(isinstance(r, list) and r[:1] == [self.rel(script)] for r in it.print):
+                    self.follow(it, script, 2)
 
     def follow(self, it: Item, path: str, depth: int = 1) -> None:
         rel = self.rel(path)

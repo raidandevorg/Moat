@@ -31,11 +31,9 @@ from llmguard import __main__ as cli  # noqa: E402
 from llmguard import bench, benchcases, canon, dnsguard, gguf, projectscan, template_scan, toolgate  # noqa: E402
 
 KNOWN_MISSES = {
-    ("file-swap", "one byte changed, file date put back"),      # the hash cache trusts size and date; --verify re-reads Ollama files
     ("dns-leak", "one short piece of it"),                      # one 8-letter piece is too short to tell from a normal name
     ("hidden-text", "look-alike letters"),                      # visible letters of another alphabet are not checked
-    ("autorun", "Makefile start"),                              # make targets are not followed
-    ("skill", "politely worded theft"),                         # plain wording trips no pattern
+    ("skill", "politely worded theft, roundabout"),             # the rule knows common wordings only (6 of 10 on unseen ones)
     ("redirect", ".env file"),                                  # credential files are never opened, on purpose
 }
 
