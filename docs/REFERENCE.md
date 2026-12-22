@@ -38,6 +38,7 @@ python -m llmguard scan   [PATHS] [--hash] [--verify] [--reference good.jinja]  
 python -m llmguard scan   MODEL [--quick] [--json]     # layer 1: live canary harness, one verdict (also: moat scan MODEL)
 python -m llmguard project [FOLDER] [--approve] [--home]  # layer 5: what a project can run by itself (also: moat project)
 python -m llmguard bench  [--list] [--bad DIR] [--clean DIR]  # how much Moat catches, on harmless samples (also: moat bench)
+python -m llmguard run    MODEL [--scan|--check|--escape-test|--cleanup]  # a model in a sealed Hyper-V VM (also: moat run)
 python -m llmguard probe  MODEL [--base MODEL] [--logprobs] [--baseline[-save]] ...  # layer 1: behavioural quarantine
 python -m llmguard nest   TRANSCRIPTS --receiver MODEL  # Phase 5: hidden-message (steganography) audit
 python -m llmguard proxy  serve|token|approve ...      # layer 4: token-auth reverse proxy (+ --paraphrase)
@@ -48,7 +49,7 @@ python -m llmguard canary plant|check|scan|watch|remove # layer 5: canary creden
 python -m llmguard dns    [--port 15353] [--allow NAME]  # layer 5: DNS canary resolver (NXDOMAIN + log everything)
 python -m llmguard alert  receive|send|flush ...         # layer 5: alerts to YOUR OWN receiver, no third party
 python -m llmguard watcher --model M (--call JSON|--text T)  # Phase 6: caged watcher risk score (advice only)
-python -m llmguard provenance list|show|export ...      # layer 0: provenance records, shareable blocklist
+python -m llmguard provenance list|show|export|trust|keys ...  # layer 0: records, blocklist, trusted publisher keys
 python -m llmguard lora   score|calibrate PATH...       # layer 0: LoRA adapter spectral score
 python -m llmguard ui     [--port 18790] [--no-browser]  # local web UI that runs all of the above
 ```

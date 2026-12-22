@@ -7,6 +7,9 @@ This file maps that research onto what llmguard already does (when this plan was
 Phase 2 / Phase 4 leftovers, 2026-10-27: 430 tests, `prove.py` 93 checks; after Phase 7 and netwatch,
 2026-10-28: 524 tests, `prove.py` 105 checks) and lists what is still to build, in order.
 
+The short, current to-do list is in `README.md`, "Picking up development". The table in section 1 is where things stood
+when this plan was written; the status notes under each phase are newer.
+
 ## 1. Where the research's five stages stand in llmguard today
 
 | Research stage (Moat name) | llmguard today | Gap |
@@ -148,7 +151,7 @@ cleans hidden characters in them). Live, an 8B llama paraphraser on the CPU took
 and changed a detail twice (a number, `range(1 0)` -> `range(1, 10)`): fine for untrusted models,
 not for precise answers.
 
-**Status 2026-12-18: items 6 to 10 done** (the broker; branch `drawbridge`). Tested with stand-in tool servers only, not
+**Status 2026-12-18: items 6 to 10 done** (the broker). Tested with stand-in tool servers only, not
 with a live model or a third-party tool server. Open: tool servers reached by URL, approval in the web UI (today:
 console or a callback), a `prove.py` section, published injection test sets, a detector for orders in ordinary words.
 
