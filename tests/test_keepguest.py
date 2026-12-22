@@ -403,7 +403,10 @@ class ControlTests(unittest.TestCase):
         with a, b:
             t = threading.Thread(target=lambda: (control.connection(b, (peer, 0)), b.close()))
             t.start()
-            a.sendall(data)
+            try:
+                a.sendall(data)
+            except ConnectionError:     # a caller who is not the host may be hung up on first (Linux, macOS)
+                pass
             a.settimeout(5)
             out = b""
             try:
